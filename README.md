@@ -1,47 +1,86 @@
 # Prime Patch
 
-Prime Patch is an Android manager derived from [KernelSU-Next](https://github.com/KernelSU-Next/KernelSU-Next), itself derived from [KernelSU](https://github.com/tiann/KernelSU). It is not a universal rooting tool: operation depends on a compatible kernel/userspace installation and a manager APK trusted by that installation.
+**Prime Patch** — Android root management app by **Prime Monir** (প্রাইম মনির).
+Patch, flash, and manage kernel-level root from one clean manager.
 
-**Application release:** `1.0.0`
+> কথার চেয়ে কাজেই আমার পরিচয় — কাজই পরিচয়।
 
-## Source and build
+**Version:** 1.0.0 · **Package:** `com.primemonir.primepatch` · **Min Android:** 8.0 (API 26)
 
-Open `manager/` in Android Studio or use the command line. The project currently configures JDK 21, Android SDK / Build Tools 36, and the NDK version declared in `manager/gradle/libs.versions.toml`. The Gradle wrapper uses Gradle 9.2.0 and downloads it if it is not already cached.
+---
 
-For a manager-only build, from `manager/`:
+## পরিচিতি / About
+
+Prime Patch একটি kernel-based root manager। Boot/init_boot image patch করে
+flash করার মাধ্যমে root চালু হয়, তারপর এই app দিয়েই superuser permission,
+module আর root status manage করা যায়।
+
+Prime Patch is built on the proven KernelSU architecture: a kernel-side
+component (LKM), a Rust userspace daemon (`ksud`), and this manager app.
+The manager is cryptographically tied to the kernel — the kernel only
+trusts a manager APK signed with the matching certificate, so no random
+app can claim root control.
+
+## Features
+
+- **Boot image patching** — patch করা file `PrimePatch_patched_*.img` নামে save হয়
+- **Superuser management** — কোন app root পাবে, per-app নিয়ন্ত্রণ
+- **Module system** — KernelSU-compatible module install/manage
+- **LKM support** — সব প্রধান GKI KMI-র জন্য `kernelsu.ko` build (android12-5.10 → android17-6.18)
+- **Signature-verified manager** — kernel শুধু সঠিক signature-এর manager-কেই মানে
+- **Premium Compose UI** — Prime Patch branding, smooth animation, dark-friendly design
+
+## Install / Patch নির্দেশ
+
+1. Release থেকে `PrimePatchV100.apk` download করে install করো।
+   পুরনো Prime Patch থাকলে আগে **uninstall** করো (signature বদলেছে)।
+2. App খুলে **Install** flow-তে যাও — নিজের ফোনের exact build-এর
+   stock `boot.img` / `init_boot.img` select করো।
+3. Patch করা image (`PrimePatch_patched_*.img`) fastboot দিয়ে flash করো:
+   `fastboot flash init_boot PrimePatch_patched_*.img` (partition ফোনভেদে আলাদা হতে পারে)
+4. Reboot-এর পর Prime Patch খুললেই root status দেখা যাবে।
+
+⚠️ **সতর্কতা:** প্রথম test spare/নিজের ফোনে করো, customer-এর ফোনে সরাসরি নয়।
+ভুল image flash করলে bootloop হতে পারে — stock firmware আর recovery path
+আগে থেকে তৈরি রাখো। Bootloader unlock ছাড়া flash হবে না, unlock-এ data wipe হয়।
+
+## Build from source
+
+Manager build (JDK 21, Android SDK 36):
 
 ```bash
-bash ./gradlew :app:assembleDebug
-# or
+cd manager
 bash ./gradlew :app:assembleRelease
 ```
 
-For a build that refreshes the Rust userspace daemon first, from the repository root:
+Full build (Rust `ksud` সহ, Linux x86-64 + NDK + `cross` লাগবে):
 
 ```bash
 bash ./build.sh
 ```
 
-The latter requires a Linux x86-64 Android NDK, Rust, and `cross`, with network/dependency access as required by Cargo and Gradle. It builds the `aarch64-linux-android` `ksud` binary and stages it at `manager/app/src/main/jniLibs/arm64-v8a/libksud.so`, then invokes the release build. It does **not** install an APK on a connected device. The manager's configured native ABI filters include `arm64-v8a`, `x86_64`, and `riscv64`; the root script only rebuilds the arm64 `ksud` payload.
+LKM build GitHub Actions workflow দিয়ে হয় — `kernel/Kbuild`-এ manager
+certificate-এর size/hash (`KSU_NEXT_MANAGER_SIZE` / `KSU_NEXT_MANAGER_HASH`)
+বসানো থাকে, যাতে তৈরি kernel শুধু Prime Patch manager-কেই trust করে।
+নিজের fork বানালে নিজের keystore-এর hash বসাতে হবে।
 
-Release signing is optional and must use your own keystore. Keep signing credentials outside the source archive and repository. The Android Gradle plugin reads the `KEYSTORE_FILE`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD` properties through the configured signing plugin.
+## Credits / কৃতিত্ব
 
-## Kernel / manager trust relationship
+**Based on [KernelSU Next](https://github.com/KernelSU-Next/KernelSU-Next)**,
+which is itself derived from [KernelSU](https://github.com/tiann/KernelSU).
+Prime Patch-এর branding, UI আর manager identity Prime Monir-এর নিজের কাজ;
+kernel/userspace architecture upstream project-গুলোর অবদান। তাদের কাজের
+জন্য আন্তরিক ধন্যবাদ।
 
-The kernel only recognizes a manager whose signing-certificate size and SHA-256 match the values configured in `kernel/Kbuild` (`KSU_NEXT_MANAGER_SIZE` / `KSU_NEXT_MANAGER_HASH`). A Prime Patch APK signed with a different key is not automatically trusted by an existing KernelSU-Next kernel. Build or configure the kernel with the intended manager certificate using the upstream project's documented process. Do not weaken this check as a workaround.
+## License
 
-## What this source contains
+Prime Patch is free software, licensed under the **GNU General Public
+License v3.0 (GPL-3.0)** — see the [LICENSE](LICENSE) file for the full text.
 
-- Prime Patch branding and Compose UI changes layered onto the KernelSU-Next manager.
-- Kernel-side code, Rust `ksud` userspace, module handling, boot-image patching code, and installation tooling inherited/adapted from the upstream architecture.
-- The manager's existing root-status, superuser-permission, module, and install flows, subject to the installed kernel/userspace capabilities.
+এর মানে: তুমি এই source ব্যবহার, পড়া, বদলানো আর বিতরণ করতে পারো,
+তবে বিতরণ করলে source-ও একই GPL-3.0 license-এ খোলা রাখতে হবে এবং
+মূল credit অক্ষুণ্ণ রাখতে হবে। কোনো warranty নেই — নিজের দায়িত্বে ব্যবহার করো।
 
-A source file or UI flow is not proof of device compatibility. Boot image installation and kernel builds are device-specific and must be validated against the target device and its recovery path.
+---
 
-## Release verification
-
-See `docs/PRIME_PATCH_1.0.0_ENGINEERING_REPORT.md` for the source audit, changes, verification results, and known limitations. Run `python3 scripts/verify-source.py` from the repository root for offline source-integrity checks. These checks do not replace Kotlin compilation, Android lint, APK generation, or device testing. A full Gradle build requires the Gradle distribution and Android dependencies to be available.
-
-## Prime Patch branding assets
-
-The app's adaptive launcher icon uses a custom Prime Patch shield/PP mark with violet and electric-cyan accents. Editable and presentation assets are maintained in `assets/branding/`: `primepatch-mark.svg` (source), `primepatch-mark.png` (high-resolution transparent mark), and `primepatch-icon-preview.png` (dark app-icon preview). Android launcher resources are in `manager/app/src/main/res/drawable/` and `mipmap-anydpi/`.
+**Developer:** Prime Monir · **Brand:** PRIME MONIR / প্রাইম মনির
