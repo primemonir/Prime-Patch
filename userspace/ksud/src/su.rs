@@ -23,7 +23,7 @@ use rustix::{
 pub fn grant_root(global_mnt: bool) -> Result<()> {
     crate::ksucalls::grant_root()?;
 
-    let mut command = Command::new("sh");
+    let mut command = Command::new("/system/bin/sh");
     let command = unsafe {
         command.pre_exec(move || {
             // WebUI shells are launched from the manager app process, so make sure
@@ -35,8 +35,9 @@ pub fn grant_root(global_mnt: bool) -> Result<()> {
             Result::Ok(())
         })
     };
-    // add /data/adb/ksu/bin to PATH
-    add_path_to_env(defs::BINARY_DIR)?;
+    // Fixed PATH (plus /data/adb/ksu/bin): never resolve root commands
+    // through an inherited, possibly writable, PATH entry.
+    add_path_to_env(defs::BINARY_DIR, false)?;
     Err(command.exec().into())
 }
 
@@ -301,9 +302,18 @@ pub fn root_shell() -> Result<()> {
         // This is actually incorrect, i don't know why.
         // command = command.env_clear();
 
+        // Drop loader-injection variables from the inherited environment
+        // even though the rest is preserved for compatibility.
+        for var in ["LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT"] {
+            command.env_remove(var);
+        }
+
         let pw = unsafe { libc::getpwuid(uid).as_ref() };
 
-        if let Some(pw) = pw {
+        if let Some(pw) = pw
+            && !pw.pw_dir.is_null()
+            && !pw.pw_name.is_null()
+        {
             let home = unsafe { CStr::from_ptr(pw.pw_dir) };
             let pw_name = unsafe { CStr::from_ptr(pw.pw_name) };
 
@@ -318,8 +328,9 @@ pub fn root_shell() -> Result<()> {
         }
     }
 
-    // add /data/adb/ksu/bin to PATH
-    add_path_to_env(defs::BINARY_DIR)?;
+    // add /data/adb/ksu/bin to PATH; without -p the inherited PATH (which may
+    // start with a writable directory) is replaced, not trusted.
+    add_path_to_env(defs::BINARY_DIR, preserve_env)?;
 
     // when KSURC_PATH exists and ENV is not set, set ENV to KSURC_PATH
     if PathBuf::from(defs::KSURC_PATH).exists() && env::var("ENV").is_err() {
@@ -358,11 +369,16 @@ pub fn root_shell() -> Result<()> {
     Err(command.exec().into())
 }
 
-fn add_path_to_env(path: &str) -> Result<()> {
-    let mut paths =
-        env::var_os("PATH").map_or(Vec::new(), |val| env::split_paths(&val).collect::<Vec<_>>());
-    let new_path = PathBuf::from(path.trim_end_matches('/'));
-    paths.push(new_path);
+fn add_path_to_env(path: &str, preserve: bool) -> Result<()> {
+    let mut paths: Vec<PathBuf> = if preserve {
+        env::var_os("PATH").map_or(Vec::new(), |val| env::split_paths(&val).collect())
+    } else {
+        ["/system/bin", "/system/xbin", "/vendor/bin", "/product/bin"]
+            .iter()
+            .map(PathBuf::from)
+            .collect()
+    };
+    paths.push(PathBuf::from(path.trim_end_matches('/')));
     let new_path_env = env::join_paths(paths)?;
     unsafe { env::set_var("PATH", new_path_env) };
     Ok(())

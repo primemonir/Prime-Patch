@@ -670,9 +670,11 @@ void __init ksu_ksud_init()
 
 void __exit ksu_ksud_exit()
 {
-    // TODO:
-    // this should be done before unregister vfs_read_kp
-    // stop_init_rc_hook();
+    /* Unconditional: if init.rc injection never ran, the read/fstat table
+     * entries still point into this module. stop_init_rc_hook() is
+     * idempotent (unhook of an absent entry is a no-op), so calling it
+     * after the early stop is safe. */
+    stop_init_rc_hook();
     unregister_kprobe(&input_event_kp);
 
     if (module_rc_buf) {

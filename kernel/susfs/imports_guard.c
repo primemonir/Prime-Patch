@@ -98,6 +98,8 @@ static const struct susfs_import susfs_imports[] = {
      * and therefore never appear here). */
     IMP(fput),
     IMP(task_work_add),
+    IMP(__symbol_get),
+    IMP(__symbol_put),
     IMP(__set_fixmap),
     IMP_DATA(memstart_addr),
     IMP_DATA(arm64_use_ng_mappings),

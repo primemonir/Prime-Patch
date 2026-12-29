@@ -158,7 +158,7 @@ static int avc_proc_show(struct seq_file *m, void *v)
 
 static int avc_proc_open(struct inode *inode, struct file *file)
 {
-	/* 0777 is deliberate (the ENOENT contract comes from sus_path's hidden set, not from the mode), so
+	/* 0666 is deliberate (the ENOENT contract comes from sus_path's hidden set, not from the mode), so
 	 * refuse non-root callers here too - see the note in susfs_enable_log.c's log_proc_open(). */
 	if (!susfs_control_visible())
 		return -ENOENT;
@@ -231,9 +231,9 @@ int susfs_avc_spoof_init(void)
 		avc_su_sid, avc_su_ctx, avc_priv_app_sid, avc_priv_app_ctx);
 
 	/* Only the /proc node is optional: avc_register() installs the hook whenever the feature is switched
-	 * on, supercall included.  0777 so DAC passes and sus_path's LSM layer gets to answer ENOENT. */
+	 * on, supercall included.  0666 so DAC passes and sus_path's LSM layer gets to answer ENOENT. */
 	if (susfs_control_node_allowed()) {
-		avc_proc_entry = proc_create("susfs_avc_spoof", 0777, NULL,
+		avc_proc_entry = proc_create("susfs_avc_spoof", 0666, NULL,
 					     &avc_proc_ops);
 		if (!avc_proc_entry)
 			pr_warn("proc_create(susfs_avc_spoof) failed\n");

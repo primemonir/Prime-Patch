@@ -1,6 +1,3 @@
--verbose
--optimizationpasses 5
-
 -dontwarn org.conscrypt.**
 -dontwarn kotlinx.serialization.**
 
@@ -37,18 +34,45 @@
 -dontwarn javax.lang.model.util.SimpleTypeVisitor8
 -dontwarn javax.lang.model.util.Types
 -dontwarn javax.tools.Diagnostic$Kind
-# Prime Patch: keep JNI / reflection entry points intact under R8
+# --- Explicit keeps (do not rely on default rules / @Keep alone) ---
+
+# JNI: cpp/jni.cc accesses Natives and Profile fields by name.
 -keep class com.rifsxd.ksunext.Natives { *; }
+-keep class com.rifsxd.ksunext.Natives$Profile { *; }
+-keep class com.rifsxd.ksunext.Natives$Profile$RootProfileFlag { *; }
+-keep class com.rifsxd.ksunext.Natives$Profile$Namespace { *; }
 -keepclasseswithmembernames class * {
     native <methods>;
 }
+
+# Enum names are serialized to JSON (templates) and parsed back with valueOf.
+-keep class com.rifsxd.ksunext.profile.Groups { *; }
+-keep class com.rifsxd.ksunext.profile.Capabilities { *; }
+-keepclassmembers enum * {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+
+# @Parcelize navigation arguments: class names and CREATOR must survive.
+-keep class com.rifsxd.ksunext.ui.viewmodel.SuperUserViewModel$AppInfo { *; }
+-keep class com.rifsxd.ksunext.ui.viewmodel.TemplateViewModel$TemplateInfo { *; }
+-keep class com.rifsxd.ksunext.ui.screen.FlashIt { *; }
+-keep class com.rifsxd.ksunext.ui.screen.FlashIt$* { *; }
+-keep class com.rifsxd.ksunext.ui.util.LkmSelection { *; }
+-keep class com.rifsxd.ksunext.ui.util.LkmSelection$* { *; }
+-keep class com.rifsxd.ksunext.ui.component.ConfirmDialogVisualsImpl { *; }
+-keepclassmembers class * implements android.os.Parcelable {
+    public static final ** CREATOR;
+}
+
+# WebUI JS bridge: method names are the JavaScript API surface.
+-keep class com.rifsxd.ksunext.ui.webui.WebViewInterface { *; }
+-keep class com.rifsxd.ksunext.ui.webui.FileOutputStreamInterface { *; }
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }
--keep class com.rifsxd.ksunext.ui.webui.** { *; }
--keep class * implements android.os.Parcelable {
-    public static final android.os.Parcelable$Creator *;
-}
--keepattributes Signature, InnerClasses, EnclosingMethod
--keepattributes RuntimeVisibleAnnotations, RuntimeVisibleParameterAnnotations
--dontwarn kotlin.**
+
+# AIDL root service interface and its Stub/Proxy.
+-keep class com.rifsxd.ksunext.IKsuInterface { *; }
+-keep class com.rifsxd.ksunext.IKsuInterface$* { *; }
+-keep class com.rifsxd.ksunext.KsuService { *; }

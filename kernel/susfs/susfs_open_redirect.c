@@ -980,10 +980,10 @@ int susfs_open_redirect_init(void)
 	or_resolve_su_sid();
 
 	/* Only the /proc node is optional.  This gate must never return early and skip other work: use_proc is a policy
-	 * switch, not a feature switch.  0777 so DAC passes and sus_path's LSM layer answers ENOENT;
+	 * switch, not a feature switch.  0666 so DAC passes and sus_path's LSM layer answers ENOENT;
 	 * without that layer the node would be world-writable, so it is not created at all (see susfs_kstat_init()). */
 	if (susfs_control_node_allowed()) {
-		or_proc_entry = proc_create("susfs_open_redirect", 0777, NULL,
+		or_proc_entry = proc_create("susfs_open_redirect", 0666, NULL,
 					    &or_proc_ops);
 		if (!or_proc_entry)
 			pr_warn("proc_create(susfs_open_redirect) failed\n");
@@ -1081,7 +1081,7 @@ static int or_proc_show(struct seq_file *m, void *v)
 
 static int or_proc_open(struct inode *inode, struct file *file)
 {
-	/* 0777 is deliberate (the ENOENT contract comes from sus_path's hidden set, not from the mode), so refuse non-root
+	/* 0666 is deliberate (the ENOENT contract comes from sus_path's hidden set, not from the mode), so refuse non-root
 	 * callers here too - see the note in susfs_enable_log.c's log_proc_open(). */
 	if (!susfs_control_visible())
 		return -ENOENT;

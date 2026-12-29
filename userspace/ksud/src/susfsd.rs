@@ -1,6 +1,6 @@
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use anyhow::{Context, Result, anyhow, ensure};
-use libc::{syscall, SYS_reboot, c_char};
+use libc::{syscall, SYS_reboot};
 use log::{info, warn};
 
 // Constants from susfsd.c
@@ -234,8 +234,7 @@ pub fn show_version() -> Result<()> {
     check_unsupported(cmd.err, CMD_SUSFS_SHOW_VERSION)?;
 
     if cmd.err == 0 {
-        let version = unsafe { CStr::from_ptr(cmd.version.as_ptr() as *const c_char) }.to_string_lossy();
-        println!("{}", version);
+        println!("{}", bounded_string(&cmd.version));
         Ok(())
     } else {
         Err(anyhow!("Invalid (Error: {})", cmd.err))
@@ -255,8 +254,7 @@ pub fn show_variant() -> Result<()> {
     check_unsupported(cmd.err, CMD_SUSFS_SHOW_VARIANT)?;
 
     if cmd.err == 0 {
-        let variant = unsafe { CStr::from_ptr(cmd.variant.as_ptr() as *const c_char) }.to_string_lossy();
-        println!("{}", variant);
+        println!("{}", bounded_string(&cmd.variant));
         Ok(())
     } else {
         Err(anyhow!("Invalid (Error: {})", cmd.err))
@@ -275,8 +273,8 @@ pub fn show_features(check_only: bool) -> Result<()> {
 
     check_unsupported(cmd.err, CMD_SUSFS_SHOW_ENABLED_FEATURES)?;
 
-    let features_cstr = unsafe { CStr::from_ptr(cmd.features.as_ptr() as *const c_char) };
-    let has_features = cmd.err == 0 && !features_cstr.to_bytes().is_empty();
+    let features = bounded_string(&cmd.features);
+    let has_features = cmd.err == 0 && !features.is_empty();
 
     if check_only {
         if has_features {
@@ -286,11 +284,21 @@ pub fn show_features(check_only: bool) -> Result<()> {
             Err(anyhow!("Unsupported"))
         }
     } else if has_features {
-        print!("{}", features_cstr.to_string_lossy());
+        print!("{features}");
         Ok(())
     } else {
         Err(anyhow!("Invalid (Error: {})", cmd.err))
     }
+}
+
+/// Kernel-filled fixed buffers are not guaranteed NUL-terminated; never scan
+/// past the end looking for one.
+fn bounded_string(buffer: &[u8]) -> String {
+    let length = buffer
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(buffer.len());
+    String::from_utf8_lossy(&buffer[..length]).into_owned()
 }
 
 fn check_unsupported(err: i32, cmd: u64) -> Result<()> {

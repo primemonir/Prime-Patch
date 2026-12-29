@@ -166,9 +166,56 @@ pub fn get_zip_uncompressed_size(zip_path: &str) -> Result<u64> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(zip_path)?)?;
     let mut total: u64 = 0;
     for i in 0..zip.len() {
-        total += zip.by_index(i)?.size();
+        total = total
+            .checked_add(zip.by_index(i)?.size())
+            .ok_or_else(|| anyhow::anyhow!("zip uncompressed size overflow"))?;
     }
     Ok(total)
+}
+
+/// The module this process is really running for, if any.
+///
+/// `KSU_MODULE` in our own environment is only a hint: a module script can
+/// rewrite it before calling ksud. The environment ksud gave the script
+/// process itself cannot be rewritten by the script, so walk the ancestors
+/// and take the nearest `KSU_MODULE` found there; fall back to our own
+/// environment only when no ancestor carries one (e.g. a daemonized caller).
+pub fn module_context_id() -> Option<String> {
+    fn parent_pid(pid: u32) -> Option<u32> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // comm is in parentheses and may contain spaces/parens; fields after
+        // the last ')' are: state ppid ...
+        let after_comm = stat.rsplit_once(')')?.1;
+        after_comm.split_whitespace().nth(1)?.parse().ok()
+    }
+    fn environ_module_id(pid: u32) -> Option<String> {
+        let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+        environ.split(|b| *b == 0).find_map(|entry| {
+            entry
+                .strip_prefix(b"KSU_MODULE=")
+                .map(|value| String::from_utf8_lossy(value).into_owned())
+        })
+    }
+    let mut pid = std::process::id();
+    for _ in 0..32 {
+        pid = parent_pid(pid)?;
+        if pid <= 1 {
+            break;
+        }
+        if let Some(id) = environ_module_id(pid) {
+            return Some(id);
+        }
+    }
+    std::env::var("KSU_MODULE").ok()
+}
+
+/// Refuse manager-only operations (risk toggle, internal config, ...) when
+/// the caller is a module script, however it dressed up its environment.
+pub fn ensure_not_module_context(what: &str) -> Result<()> {
+    if let Some(id) = module_context_id() {
+        bail!("{what} is not allowed from module context ({id})");
+    }
+    Ok(())
 }
 
 pub fn switch_mnt_ns(pid: i32) -> Result<()> {
@@ -217,7 +264,9 @@ pub fn umask(mask: u32) {
 }
 
 pub fn has_magisk() -> bool {
-    which::which("magisk").is_ok()
+    // Not a PATH lookup: a planted "magisk" in a writable PATH entry must not
+    // count (and nothing here may ever execute it).
+    Path::new("/data/adb/magisk/magisk").exists() || Path::new("/sbin/magisk").exists()
 }
 
 fn link_ksud_to_bin() -> Result<()> {
@@ -272,12 +321,12 @@ pub fn uninstall(package_name: &str) -> Result<()> {
         out_name: None,
     })?;
     println!("- Uninstall KernelSU-Next manager..");
-    Command::new("pm")
+    Command::new("/system/bin/pm")
         .args(["uninstall", package_name])
         .spawn()?;
     println!("- Rebooting in 5 seconds..");
     std::thread::sleep(std::time::Duration::from_secs(5));
-    Command::new("reboot").spawn()?;
+    Command::new("/system/bin/reboot").spawn()?;
     Ok(())
 }
 

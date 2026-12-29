@@ -245,6 +245,12 @@ void __init ksu_app_profile_init(void)
     int ret;
     void *raw_spin_lock_irq_sym = find_kernel_symbol_exact("_raw_spin_lock_irq");
     void *seccomp_filter_release_sym = find_kernel_symbol_exact("seccomp_filter_release");
+    if (!seccomp_filter_release_sym || !raw_spin_lock_irq_sym) {
+        /* Never scan through a NULL symbol: assume the non-backport layout
+         * (has_call_to_spin_lock stays false) instead of dereferencing 0. */
+        pr_err("seccomp_filter_release/_raw_spin_lock_irq not found, skip backport probe\n");
+        return;
+    }
     ret = kallsyms_lookup_size_offset(seccomp_filter_release_sym, &size, NULL);
     if (!ret || !size) {
         pr_err("failed to get size of seccomp_filter_release: %d, use 128\n", ret);

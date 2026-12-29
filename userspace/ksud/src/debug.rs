@@ -47,7 +47,7 @@ pub fn set_manager(pkg: &str) -> Result<()> {
     let appid = get_pkg_appid(pkg)?;
     set_kernel_param(appid)?;
     // force-stop it
-    let _ = Command::new("am").args(["force-stop", pkg]).status();
+    let _ = Command::new("/system/bin/am").args(["force-stop", pkg]).status();
     Ok(())
 }
 

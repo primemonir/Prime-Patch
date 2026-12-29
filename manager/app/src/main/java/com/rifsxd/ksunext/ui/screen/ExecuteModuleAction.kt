@@ -30,10 +30,12 @@ import com.ramcosta.composedestinations.navigation.DestinationsNavigator
 import com.rifsxd.ksunext.R
 import com.rifsxd.ksunext.ui.component.KeyEventBlocker
 import com.rifsxd.ksunext.ui.util.LocalSnackbarHost
+import com.rifsxd.ksunext.ui.util.appendCappedLog
 import com.rifsxd.ksunext.ui.util.runModuleAction
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
@@ -41,14 +43,18 @@ import java.util.*
 @Composable
 @Destination<RootGraph>
 fun ExecuteModuleActionScreen(navigator: DestinationsNavigator, moduleId: String) {
-    var text by rememberSaveable { mutableStateOf("") }
-    var tempText: String
-    val logContent = rememberSaveable { StringBuilder() }
+    // Log stays in memory only: rememberSaveable would put the whole log in
+    // the saved-instance-state Bundle (TransactionTooLarge on large logs).
+    var text by remember { mutableStateOf("") }
+    val logContent = remember { StringBuilder() }
     val snackBarHost = LocalSnackbarHost.current
     val scope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
-    var actionResult: Boolean
-    var isActionRunning by rememberSaveable { mutableStateOf(true) }
+    var isActionRunning by rememberSaveable { mutableStateOf(false) }
+    // Module actions run as root and this screen is reachable from an
+    // exported activity intent, so execution always needs explicit consent.
+    var confirmed by rememberSaveable { mutableStateOf(false) }
+    var hasStarted by rememberSaveable { mutableStateOf(false) }
 
     val context = LocalContext.current
     // Read developer options from SharedPreferences
@@ -67,29 +73,68 @@ fun ExecuteModuleActionScreen(navigator: DestinationsNavigator, moduleId: String
         // Disable back button if action is running
     }
 
-    LaunchedEffect(Unit) {
-        if (text.isNotEmpty()) {
+    if (!confirmed) {
+        AlertDialog(
+            onDismissRequest = { navigator.popBackStack() },
+            title = { Text(stringResource(R.string.action)) },
+            text = { Text(stringResource(R.string.module_action_confirm, moduleId)) },
+            confirmButton = {
+                TextButton(onClick = { confirmed = true }) {
+                    Text(stringResource(R.string.confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { navigator.popBackStack() }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
+        )
+    }
+
+    LaunchedEffect(confirmed) {
+        if (!confirmed || hasStarted) {
+            // Recreated after the action already started (rotation/process
+            // death): never re-run it silently.
+            if (hasStarted && text.isEmpty()) isActionRunning = false
             return@LaunchedEffect
         }
-        withContext(Dispatchers.IO) {
-            runModuleAction(
-                moduleId = moduleId,
-                onStdout = {
-                    tempText = "$it\n"
-                    if (tempText.startsWith("[H[J")) { // clear command
-                        text = tempText.substring(6)
-                    } else {
-                        text += tempText
-                    }
-                    logContent.append(it).append("\n")
-                },
-                onStderr = {
-                    logContent.append(it).append("\n")
-                }
-            ).let {
-                actionResult = it
+        hasStarted = true
+        isActionRunning = true
+        val output = Channel<Pair<Boolean, String>>(Channel.UNLIMITED)
+        val operation = async(Dispatchers.IO) {
+            try {
+                runModuleAction(
+                    moduleId = moduleId,
+                    onStdout = { output.trySend(false to it) },
+                    onStderr = { output.trySend(true to it) }
+                )
+            } finally {
+                output.close()
             }
         }
+        // Consume output on the main coroutine, batched per drain, so root
+        // shell callbacks never mutate Compose state from an IO thread.
+        for ((isError, line) in output) {
+            var display = text
+            var currentIsError = isError
+            var currentLine = line
+            while (true) {
+                appendCappedLog(logContent, currentLine + "\n")
+                if (!currentIsError) {
+                    val lineText = currentLine + "\n"
+                    display = if (lineText.startsWith("\u001b[H\u001b[J")) {
+                        lineText.substring(6)
+                    } else {
+                        appendCappedLog(display, lineText)
+                    }
+                }
+                val next = output.tryReceive().getOrNull() ?: break
+                currentIsError = next.first
+                currentLine = next.second
+            }
+            text = display
+        }
+        operation.await()
         isActionRunning = false
     }
 

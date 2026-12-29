@@ -141,34 +141,31 @@ static void sus_path_iop_restore(struct sus_path_entry *e);
  * failing the registration - the rule still hides everything the other faces cover. */
 static atomic_t n_iop_arm_fail = ATOMIC_INIT(0);
 
-/* Let DAC through, so that the LSM layer is the only thing that can refuse: DAC runs before the
- * LSM chain and answers EACCES for a denying mode before any hook could turn it into ENOENT.
- * Relaxing once at registration - the one moment the inode is in hand - costs nothing afterwards,
- * unlike the old per-check DAC probes.  It is not disguised back on the way out: only non-root
- * callers are hidden at all, and root can see the file anyway.  The inode is ihold'ed for the
- * rule's lifetime, so it cannot be evicted and re-read with the original mode. */
+/* Let DAC through for read/exec, so the LSM layer can answer ENOENT instead of DAC answering
+ * EACCES first (DAC runs before the LSM chain).  Relaxing once at registration - the one moment
+ * the inode is in hand - costs nothing afterwards.  The inode is ihold'ed for the rule's
+ * lifetime, so it cannot be evicted and re-read with the original mode.
+ *
+ * Never grant a write bit: group/other get r-x only and any pre-existing group/other write bit
+ * is stripped while the rule lives (restored from orig_mode on removal).  The owner bits are
+ * kept (plus r-x) so the owner/root workflow is unchanged; root bypasses DAC anyway.  A write
+ * open by a non-owner therefore fails DAC with EACCES rather than ENOENT - an existence hint,
+ * accepted in exchange for the hidden file never being world/group-writable if a hook path is
+ * ever bypassed. */
 static void sus_path_relax_mode(struct sus_path_entry *e)
 {
-    umode_t mode;
+    umode_t mode, relaxed;
 
     if (!e->inode)
         return;
 
     mode = READ_ONCE(e->inode->i_mode);
-    if ((mode & (S_IRWXU | S_IRWXG | S_IRWXO)) == 0777)
-        return;                 /* already open, or another rule did it */
+    relaxed = (mode | 0555) & ~(umode_t)(S_IWGRP | S_IWOTH);
+    if (relaxed == mode)
+        return;                 /* already in the relaxed shape, or another rule did it */
 
     e->orig_mode = mode;
-    WRITE_ONCE(e->inode->i_mode, (mode & ~(umode_t)(S_IRWXU | S_IRWXG | S_IRWXO)) | 0777);
-}
-
-static void sus_path_restore_mode(struct sus_path_entry *e)
-{
-    if (!e->inode || !e->orig_mode)
-        return;
-
-    WRITE_ONCE(e->inode->i_mode, e->orig_mode);
-    e->orig_mode = 0;
+    WRITE_ONCE(e->inode->i_mode, relaxed);
 }
 
 static void sus_path_entry_set_path(struct sus_path_entry *e, const char *path);
@@ -191,6 +188,32 @@ static atomic_t sus_path_pending_tries = ATOMIC_INIT(0);
 /* One resolution pass at a time: the supercall and the retry timer would race on the
  * same entries and on the per-entry pass marker. */
 static DEFINE_MUTEX(sus_path_pending_lock);
+
+/* Restore the pre-relax mode, unless another live rule covers the same inode: then hand
+ * orig_mode to that rule instead of un-relaxing under it (its removal restores for real).
+ * Caller holds sus_path_lifecycle_lock; the list scan takes sus_path_lock. */
+static void sus_path_restore_mode(struct sus_path_entry *e)
+{
+    struct sus_path_entry *cur;
+
+    if (!e->inode || !e->orig_mode)
+        return;
+
+    spin_lock(&sus_path_lock);
+    list_for_each_entry(cur, &sus_path_list, list) {
+        if (cur != e && cur->inode == e->inode) {
+            if (!cur->orig_mode)
+                cur->orig_mode = e->orig_mode;
+            e->orig_mode = 0;
+            spin_unlock(&sus_path_lock);
+            return;
+        }
+    }
+    spin_unlock(&sus_path_lock);
+
+    WRITE_ONCE(e->inode->i_mode, e->orig_mode);
+    e->orig_mode = 0;
+}
 
 static void sus_path_pending_work(struct work_struct *w);
 static DECLARE_DELAYED_WORK(sus_path_pending_wq, sus_path_pending_work);
@@ -2261,7 +2284,7 @@ static int sus_path_show_list(char *buf, const struct kernel_param *kp)
 
 /* ---- /proc/susfs_path: the same table and the same command layer as hide_list ----
  * cat it for the listing; add <path> / del <path> / clear as above.  Same contract as the other
- * control nodes: mode 0777 so DAC does not answer EACCES first, root-only through the uid check
+ * control nodes: mode 0666 so DAC does not answer EACCES first, root-only through the uid check
  * in open() AND write() (an fd opened before privileges were dropped is not a way in either),
  * and registered in the self-protected set so everyone else gets ENOENT. */
 static struct proc_dir_entry *sus_path_node_entry;
@@ -2282,7 +2305,7 @@ static int sus_path_proc_show(struct seq_file *m, void *v)
 
 static int sus_path_proc_open(struct inode *inode, struct file *file)
 {
-    /* 0777 node + this check: a restrictive mode would answer EACCES (advertising that the
+    /* 0666 node + this check: a restrictive mode would answer EACCES (advertising that the
      * node exists) before sus_path could answer ENOENT. */
     if (!susfs_control_visible())
         return -ENOENT;
@@ -2653,12 +2676,12 @@ int sus_path_init(void)
      * their former shape. */
 
     /* The control node goes up LAST, and only when the layer that hides it is really installed
-     * (susfs_control_node_allowed()): a 0777 world-writable node without the thing that answers
+     * (susfs_control_node_allowed()): a 0666 world-writable node without the thing that answers
      * ENOENT for it must not exist.  It has to be created before susfs_self_hide_nodes() runs,
      * which is why it is here and not in susfs_main.c - that list is registered after every
      * layer's own init, so paths resolve. */
     if (susfs_control_node_allowed()) {
-        sus_path_node_entry = proc_create("susfs_path", 0777, NULL, &sus_path_proc_ops);
+        sus_path_node_entry = proc_create("susfs_path", 0666, NULL, &sus_path_proc_ops);
         if (!sus_path_node_entry)
             pr_warn("sus_path: proc_create(susfs_path) failed - the listing stays reachable through the hide_list parameter\n");
     } else {
@@ -2697,7 +2720,7 @@ void sus_path_exit(void)
     mutex_unlock(&sus_path_lifecycle_lock);
 
     /* Our own node goes down first, while the LSM layer that hides it is still armed: the
-     * reverse order would expose a 0777 control surface for the duration of the unload. */
+     * reverse order would expose a 0666 control surface for the duration of the unload. */
     if (sus_path_node_entry) {
         proc_remove(sus_path_node_entry);
         sus_path_node_entry = NULL;

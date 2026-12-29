@@ -113,7 +113,7 @@ pub fn unload() -> Result<()> {
 
     // 1. stop (Android init stop command - stops all services)
     info!("unload: stopping Android services...");
-    let _ = Command::new("stop").status();
+    let _ = Command::new("/system/bin/stop").status();
 
     // 2. Kill all su domain processes and processes holding ksu fds (except ourselves)
     info!("unload: killing su domain processes...");
@@ -148,7 +148,7 @@ pub fn unload() -> Result<()> {
 
     // 5. start (Android init start command - restarts all services)
     info!("unload: restarting Android services...");
-    let _ = Command::new("start").status();
+    let _ = Command::new("/system/bin/start").status();
 
     // 6. Exit
     info!("unload: done, exiting ksud");

@@ -19,6 +19,19 @@ use regex_lite::Regex;
 use crate::assets;
 use crate::feature_id::{FeatureId, parse_feature_id};
 
+/// GKI kernels are 5.10+ and every major release after 5 (6.1, 6.6, ...).
+/// The patch level says nothing about GKI: 4.19.191 is not GKI, 6.1.0 is.
+fn is_gki_kernel_version(major: i32, minor: i32) -> bool {
+    major > 5 || (major == 5 && minor >= 10)
+}
+
+/// A stock-image backup name is only ever the lowercase hex SHA1 ksud itself
+/// computed; anything else in a (possibly crafted) boot image is rejected so
+/// it can never steer the backup path outside the backup directory.
+fn is_valid_sha1_hex(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[cfg(target_os = "android")]
 mod android {
     use super::Result;
@@ -27,8 +40,9 @@ mod android {
     use anyhow::{Context, anyhow, bail, ensure};
     use regex_lite::Regex;
     use std::fs::OpenOptions;
-    use std::io::Write;
+    use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileTypeExt;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -37,7 +51,7 @@ mod android {
 
     pub(super) fn ensure_gki_kernel() -> Result<()> {
         let version = get_kernel_version()?;
-        let is_gki = version.0 == 5 && version.1 >= 10 || version.2 > 5;
+        let is_gki = super::is_gki_kernel_version(version.0, version.1);
         ensure!(is_gki, "only support GKI kernel");
         Ok(())
     }
@@ -89,7 +103,7 @@ mod android {
             .find(|entry| entry.path().extension().is_some_and(|ext| ext == "ko"))
             .map(|entry| entry.path())
             .ok_or_else(|| anyhow!("No kernel module found"))?;
-        let output = Command::new("modinfo").arg(modfile).output()?;
+        let output = Command::new("/system/bin/modinfo").arg(modfile).output()?;
         for line in output.stdout.lines().map_while(Result::ok) {
             if line.starts_with("vermagic") {
                 return parse_kmi(&line);
@@ -102,7 +116,7 @@ mod android {
         parse_kmi_from_uname().or_else(|_| parse_kmi_from_modules())
     }
 
-    fn calculate_sha1(file_path: impl AsRef<Path>) -> Result<String> {
+    pub(super) fn calculate_sha1(file_path: impl AsRef<Path>) -> Result<String> {
         use sha1::Digest;
         use std::io::Read;
         let mut file = std::fs::File::open(file_path.as_ref())?;
@@ -151,6 +165,7 @@ mod android {
     }
 
     pub(super) fn clean_backup(sha1: &str) -> Result<()> {
+        ensure!(super::is_valid_sha1_hex(sha1), "invalid backup sha1");
         println!("- Clean up backup");
         let backup_name = format!("{KSU_BACKUP_FILE_PREFIX}{sha1}");
         let dir = std::fs::read_dir(KSU_BACKUP_DIR)?;
@@ -174,20 +189,47 @@ mod android {
 
     pub(super) fn flash_partition(partition: &str, data: &[u8]) -> Result<()> {
         let mut blk = std::fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .truncate(false)
             .create(false)
             .open(partition)
             .with_context(|| format!("open {partition}"))?;
-        unsafe {
-            const BLKROSET: i32 = libc::_IO(0x12, 93);
-            let mut val: libc::c_int = 0;
-            if libc::ioctl(blk.as_raw_fd(), BLKROSET, &raw mut val) != 0 {
-                bail!("Failed to set rw for {partition}: {}", *libc::__errno());
+        let file_type = blk.metadata()?.file_type();
+        if file_type.is_block_device() {
+            unsafe {
+                const BLKROSET: i32 = libc::_IO(0x12, 93);
+                let mut val: libc::c_int = 0;
+                if libc::ioctl(blk.as_raw_fd(), BLKROSET, &raw mut val) != 0 {
+                    bail!("Failed to set rw for {partition}: {}", *libc::__errno());
+                }
+                // Never start a write that cannot fit: a half-written boot
+                // partition is a brick, a refused flash is not.
+                const BLKGETSIZE64: i32 = libc::_IOR::<u64>(0x12, 114) as i32;
+                let mut size: u64 = 0;
+                if libc::ioctl(blk.as_raw_fd(), BLKGETSIZE64, &raw mut size) != 0 {
+                    bail!("Failed to get size of {partition}: {}", *libc::__errno());
+                }
+                ensure!(
+                    (data.len() as u64) <= size,
+                    "image ({} bytes) is larger than {partition} ({size} bytes)",
+                    data.len()
+                );
             }
+        } else if file_type.is_file() {
+            // A user-supplied file must not keep stale trailing bytes from a
+            // previous, larger image.
+            blk.set_len(0).context("truncate output file failed")?;
         }
+        blk.seek(SeekFrom::Start(0))?;
         blk.write_all(data).context("flash boot failed")?;
         blk.sync_all().context("sync boot failed")?;
+        // Read back and compare before calling this a success.
+        blk.seek(SeekFrom::Start(0))?;
+        let mut readback = vec![0u8; data.len()];
+        blk.read_exact(&mut readback)
+            .context("readback of flashed image failed")?;
+        ensure!(readback == data, "readback of {partition} does not match flashed image");
         Ok(())
     }
 
@@ -792,11 +834,11 @@ pub fn patch(args: BootPatchArgs) -> Result<()> {
             cpio.add("kernelsu.ko", CpioEntry::regular(0o755, kernelsu_ko))?;
 
             #[cfg(target_os = "android")]
-            if !is_kernelsu_patched
-                && flash
-                && let Err(e) = do_backup(&mut cpio, &boot_image_file)
-            {
-                println!("- Backup stock image failed: {e:?}");
+            if !is_kernelsu_patched && flash {
+                // No backup, no flash: without the stock image there is no
+                // way back if the patched image does not boot.
+                do_backup(&mut cpio, &boot_image_file)
+                    .context("backup of stock boot image failed, refusing to flash")?;
             }
         }
 
@@ -996,21 +1038,40 @@ pub fn restore(args: BootRestoreArgs) -> Result<()> {
 
     #[cfg(target_os = "android")]
     let mut stock_boot: Option<PathBuf> = None;
+    #[cfg(target_os = "android")]
+    let mut backup_sha: Option<String> = None;
 
     #[cfg(target_os = "android")]
     if let Some(backup_file) = cpio.entry_by_name(BACKUP_FILENAME) {
         let sha = String::from_utf8(backup_file.data().unwrap_or_default().to_vec())?;
-        let sha = sha.trim();
-        let backup_path =
-            PathBuf::from(KSU_BACKUP_DIR).join(format!("{KSU_BACKUP_FILE_PREFIX}{sha}"));
-        if backup_path.is_file() {
-            println!("- Using backup file {}", backup_path.display());
-            stock_boot = Some(backup_path);
+        let sha = sha.trim().to_ascii_lowercase();
+        if !is_valid_sha1_hex(&sha) {
+            // Crafted boot images must not steer this path outside the
+            // backup directory (e.g. sha = "../../something").
+            println!("- Warning: invalid backup sha1 in boot image, ignoring backup info!");
         } else {
-            println!("- Warning: no backup {} found!", backup_path.display());
-        }
-        if let Err(e) = clean_backup(sha) {
-            println!("- Warning: Cleanup backup image failed: {e}");
+            let backup_path =
+                PathBuf::from(KSU_BACKUP_DIR).join(format!("{KSU_BACKUP_FILE_PREFIX}{sha}"));
+            if backup_path.is_file() {
+                // Only flash a backup that really is the stock image it
+                // claims to be: hash must match its name and it must parse
+                // as a boot image.
+                let verified = calculate_sha1(&backup_path).is_ok_and(|actual| actual == sha)
+                    && std::fs::read(&backup_path)
+                        .is_ok_and(|bytes| BootImage::parse(&bytes).is_ok());
+                if verified {
+                    println!("- Using backup file {}", backup_path.display());
+                    stock_boot = Some(backup_path);
+                } else {
+                    println!(
+                        "- Warning: backup {} failed verification, ignoring it!",
+                        backup_path.display()
+                    );
+                }
+            } else {
+                println!("- Warning: no backup {} found!", backup_path.display());
+            }
+            backup_sha = Some(sha);
         }
     } else {
         println!("- Backup info is absent!");
@@ -1067,6 +1128,15 @@ pub fn restore(args: BootRestoreArgs) -> Result<()> {
         println!("- {}", output_image.display().to_string().trim_matches('"'));
     }
 
+    // Only drop the other backups once the restore has actually succeeded;
+    // deleting them first would remove the fallback if flashing fails.
+    #[cfg(target_os = "android")]
+    if let Some(sha) = backup_sha
+        && let Err(e) = clean_backup(&sha)
+    {
+        println!("- Warning: Cleanup backup image failed: {e}");
+    }
+
     println!("- Done!");
     Ok(())
 }
@@ -1101,6 +1171,25 @@ fn rebuild_without_ksu(
 #[cfg(test)]
 mod block_modules_tests {
     use super::*;
+
+    #[test]
+    fn gki_check_accepts_only_gki_kernels() {
+        assert!(!is_gki_kernel_version(4, 19)); // 4.19.191 is not GKI
+        assert!(!is_gki_kernel_version(5, 4));
+        assert!(is_gki_kernel_version(5, 10));
+        assert!(is_gki_kernel_version(5, 15));
+        assert!(is_gki_kernel_version(6, 1)); // 6.1.0 is GKI
+        assert!(is_gki_kernel_version(6, 6));
+    }
+
+    #[test]
+    fn backup_sha1_validation_rejects_traversal() {
+        assert!(is_valid_sha1_hex("0123456789abcdef0123456789abcdef01234567"));
+        assert!(!is_valid_sha1_hex("../../etc/passwd"));
+        assert!(!is_valid_sha1_hex("0123456789abcdef"));
+        assert!(!is_valid_sha1_hex("0123456789abcdef0123456789abcdef0123456/"));
+        assert!(!is_valid_sha1_hex(""));
+    }
 
     #[test]
     fn parse_block_module_accepts_valid_names() {

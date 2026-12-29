@@ -10,6 +10,7 @@
 #include <linux/moduleparam.h>
 #endif
 #include <crypto/hash.h>
+#include <linux/crypto.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
 #include <crypto/sha2.h>
 #else
@@ -96,6 +97,25 @@ static bool read_length_prefixed_end(struct file *fp, loff_t *pos, loff_t contai
 	return true;
 }
 
+/*
+ * Manager identity check - scope and limits (read before trusting it):
+ *
+ * This verifies ONLY that the APK v2 signing block contains exactly one
+ * signer with exactly one certificate whose size and SHA-256 match the
+ * pinned manager cert. It does NOT verify the signer's signature over the
+ * signed data, nor the APK content digests: a certificate is public, so
+ * anyone can embed a copy of it in a hand-built v2 block. The actual
+ * authenticity barrier is Android PackageManager, which verifies the real
+ * signature at install time, plus /data/app being writable only by the
+ * system - this kernel check only binds "the package PM installed under
+ * the manager name" to the pinned cert. Do not treat it as standalone
+ * signature verification.
+ *
+ * Fail-closed edges: v3/v3.1-only signed APKs are rejected (unknown block
+ * id), multiple signers/certificates are rejected below, ZIP64 is
+ * rejected. Full signed-data/content-digest verification is future work
+ * and needs a device-verified test matrix before it can gate crowning.
+ */
 static bool check_block(struct file *fp, loff_t *pos, loff_t block_end, unsigned expected_size,
 			const char *expected_sha256)
 {
@@ -130,6 +150,12 @@ static bool check_block(struct file *fp, loff_t *pos, loff_t block_end, unsigned
 	if (!read_exact(fp, cert, certificate_size, pos, certificates_end))
 		return false;
 
+	/* Exactly one certificate and exactly one signer: extra entries are
+	 * not inspected, so their presence must fail closed instead of being
+	 * silently ignored. */
+	if (*pos != certificates_end || signer_end != signers_end)
+		return false;
+
 	unsigned char digest[SHA256_DIGEST_SIZE];
 	if (ksu_sha256(cert, certificate_size, digest)) {
 		pr_info("sha256 error\n");
@@ -140,8 +166,10 @@ static bool check_block(struct file *fp, loff_t *pos, loff_t block_end, unsigned
 	hash_str[SHA256_DIGEST_SIZE * 2] = '\0';
 
 	bin2hex(hash_str, digest, SHA256_DIGEST_SIZE);
-	pr_info("sha256: %s, expected: %s\n", hash_str, expected_sha256);
-	return strcmp(expected_sha256, hash_str) == 0;
+	if (strlen(expected_sha256) != SHA256_DIGEST_SIZE * 2)
+		return false;
+	/* No hash in dmesg; constant-time compare. */
+	return crypto_memneq(expected_sha256, hash_str, SHA256_DIGEST_SIZE * 2) == 0;
 }
 
 static __always_inline bool check_v2_signature(char *path,

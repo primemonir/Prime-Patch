@@ -16,11 +16,18 @@ const REMOTE_RISK_URL: &str =
 const RISK_CACHE_PATH: &str = concatcp!(defs::CACHE_DIR, "risk.json");
 
 const MAX_SCAN_BYTES_PER_FILE: u64 = 8 * 1024 * 1024;
+/// Caps so a crafted zip cannot keep the scanner busy forever.
+const MAX_SCAN_ENTRIES: usize = 10_000;
+const MAX_SCAN_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+/// Remote rules are small; anything bigger is not a risk catalog.
+const MAX_RISK_JSON_BYTES: usize = 1024 * 1024;
+/// Fetch remote rules at most this often; installs in between use the cache.
+const RISK_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 const RISK_CONFIG_MODULE_ID: &str = "internal.ksud.risk";
 const RISK_CONFIG_KEY: &str = "risk.enabled";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RiskSeverity {
     Low,
@@ -52,14 +59,42 @@ fn parse_risk_catalog(json: &[u8]) -> Result<RiskCatalog, serde_json::Error> {
     serde_json::from_slice(json)
 }
 
+/// A catalog only counts if it actually protects something: an empty rule
+/// set (the classic captive-portal/MITM answer) is invalid, as are absurd
+/// rule/pattern counts that would make scanning itself a DoS.
+fn is_valid_catalog(catalog: &RiskCatalog) -> bool {
+    !catalog.hash.is_empty()
+        && catalog.hash.len() <= 128
+        && catalog.hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && !catalog.rules.is_empty()
+        && catalog.rules.len() <= 1000
+        && catalog.rules.iter().all(|rule| {
+            !rule.patterns.is_empty()
+                && rule.patterns.len() <= 1000
+                && rule
+                    .patterns
+                    .iter()
+                    .all(|pattern| !pattern.trim().is_empty() && pattern.len() <= 256)
+        })
+}
+
+fn parse_valid_catalog(json: &[u8]) -> Option<RiskCatalog> {
+    if json.len() > MAX_RISK_JSON_BYTES {
+        return None;
+    }
+    parse_risk_catalog(json).ok().filter(is_valid_catalog)
+}
+
 pub fn should_update_risk_cache(local_json: &[u8], remote_json: &[u8]) -> bool {
-    let Ok(local) = parse_risk_catalog(local_json) else {
-        // Local cache is unreadable; only accept a *valid* remote catalog.
-        return parse_risk_catalog(remote_json).is_ok();
+    let Some(local) = parse_valid_catalog(local_json) else {
+        // Local cache is unreadable/empty; only accept a *valid, non-empty*
+        // remote catalog.
+        return parse_valid_catalog(remote_json).is_some();
     };
-    let Ok(remote) = parse_risk_catalog(remote_json) else {
-        // Remote is unreadable (e.g. a hijacked response or error page);
-        // never let it replace a valid local cache.
+    let Some(remote) = parse_valid_catalog(remote_json) else {
+        // Remote is unreadable or empty (e.g. a hijacked response, captive
+        // portal, or error page); never let it replace a valid local cache
+        // and switch risk detection off.
         return false;
     };
 
@@ -69,16 +104,24 @@ pub fn should_update_risk_cache(local_json: &[u8], remote_json: &[u8]) -> bool {
 fn fetch_remote_risk_json() -> Option<Vec<u8>> {
     // Wrap wget with the timeout applet so a blackholed/hijacked network
     // path cannot stall module installation indefinitely.
+    // head -c caps the stream itself, so a hostile/fast endpoint cannot make
+    // us buffer unbounded data before the size check below.
     let script = format!(
-        "timeout 15 '{}' wget -q -O - -- '{}'",
-        assets::BUSYBOX_PATH, REMOTE_RISK_URL
+        "'{0}' timeout 15 '{0}' wget -q -O - -- '{1}' | '{0}' head -c {2}",
+        assets::BUSYBOX_PATH,
+        REMOTE_RISK_URL,
+        MAX_RISK_JSON_BYTES + 1
     );
     let output = Command::new(assets::BUSYBOX_PATH)
         .args(["ash", "-c", &script])
         .output()
         .ok()?;
 
-    if !output.status.success() {
+    if output.stdout.len() > MAX_RISK_JSON_BYTES {
+        warn!("Remote risk rules exceed size cap, ignoring");
+        return None;
+    }
+    if output.stdout.is_empty() {
         warn!("Failed to fetch risk rules from {REMOTE_RISK_URL}");
         return None;
     }
@@ -92,10 +135,20 @@ fn load_risk_json() -> Vec<u8> {
         warn!("Failed to ensure risk cache dir exists: {err}");
     }
 
-    let local_bytes = std::fs::read(cache_path).ok();
+    let local_bytes = std::fs::read(cache_path)
+        .ok()
+        .filter(|bytes| parse_valid_catalog(bytes).is_some());
+    // Do not hit the network on every install: a fresh cache is enough.
+    let cache_fresh = std::fs::metadata(cache_path)
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age < RISK_CACHE_TTL));
     // A hijacked/captive-portal response must never poison the on-disk
-    // cache, so only accept remote bytes that parse as a valid catalog.
-    let remote_bytes = fetch_remote_risk_json().filter(|bytes| parse_risk_catalog(bytes).is_ok());
+    // cache, so only accept remote bytes that are a valid, non-empty catalog.
+    let remote_bytes = if cache_fresh && local_bytes.is_some() {
+        None
+    } else {
+        fetch_remote_risk_json().filter(|bytes| parse_valid_catalog(bytes).is_some())
+    };
 
     match (local_bytes, remote_bytes) {
         (Some(local), Some(remote)) => {
@@ -133,16 +186,24 @@ fn tokenize_risk_text(text: &str) -> Vec<String> {
 }
 
 fn load_compiled_rules() -> Vec<CompiledRule> {
+    // The remote catalog is unsigned, so it is only ever allowed to *add*
+    // rules on top of the bundled ones, never to remove or weaken them: a
+    // MITM/captive-portal answer (empty or downgraded rules) therefore
+    // cannot switch protection off. Removing a bundled rule takes an app
+    // update, which is the safe direction to err in.
+    let mut groups: Vec<RiskGroup> = serde_json::from_str::<RiskCatalog>(DEFAULT_RISK_JSON)
+        .map(|catalog| catalog.rules)
+        .unwrap_or_default();
     let risk_json = load_risk_json();
-    let groups: Vec<RiskGroup> = match parse_risk_catalog(&risk_json) {
-        Ok(catalog) => catalog.rules,
-        Err(err) => {
-            warn!("Failed to parse risk catalog from cache: {err}. Falling back to bundled rules.");
-            serde_json::from_str::<RiskCatalog>(DEFAULT_RISK_JSON)
-                .map(|catalog| catalog.rules)
-                .unwrap_or_default()
+    if let Some(catalog) = parse_valid_catalog(&risk_json) {
+        for group in catalog.rules {
+            if !groups.contains(&group) {
+                groups.push(group);
+            }
         }
-    };
+    } else {
+        warn!("Risk catalog from cache/remote is invalid or empty; using bundled rules only.");
+    }
 
     groups
         .into_iter()
@@ -161,19 +222,22 @@ fn load_compiled_rules() -> Vec<CompiledRule> {
 
 fn match_rules(rules: &[CompiledRule], text: &str) -> Option<RiskMatch> {
     let tokens = tokenize_risk_text(text);
-    rules.iter().find_map(|rule| {
-        rule.patterns
-            .iter()
-            .any(|pattern| {
+    // Highest severity wins: a low/medium hit earlier in the catalog must not
+    // mask an extreme one later in the same file.
+    rules
+        .iter()
+        .filter(|rule| {
+            rule.patterns.iter().any(|pattern| {
                 tokens
                     .windows(pattern.len())
                     .any(|window| window == pattern.as_slice())
             })
-            .then(|| RiskMatch {
-                reason: rule.reason.clone(),
-                severity: rule.severity,
-            })
-    })
+        })
+        .max_by_key(|rule| rule.severity)
+        .map(|rule| RiskMatch {
+            reason: rule.reason.clone(),
+            severity: rule.severity,
+        })
 }
 
 pub fn contains_risk_in_module(zip_path: &Path) -> Option<RiskMatch> {
@@ -197,6 +261,15 @@ pub fn contains_risk_in_module(zip_path: &Path) -> Option<RiskMatch> {
         }
     };
 
+    if archive.len() > MAX_SCAN_ENTRIES {
+        warn!("Risk scan: zip has too many entries, refusing to scan");
+        return Some(RiskMatch {
+            reason: "module zip has too many entries to scan safely".to_owned(),
+            severity: RiskSeverity::High,
+        });
+    }
+    let mut best: Option<RiskMatch> = None;
+    let mut scanned_total: u64 = 0;
     let mut buffer: Vec<u8> = Vec::new();
     for index in 0..archive.len() {
         let entry = match archive.by_index(index) {
@@ -217,14 +290,30 @@ pub fn contains_risk_in_module(zip_path: &Path) -> Option<RiskMatch> {
             continue;
         }
 
+        scanned_total = scanned_total.saturating_add(buffer.len() as u64);
+        if scanned_total > MAX_SCAN_TOTAL_BYTES {
+            warn!("Risk scan: total scan budget exceeded");
+            return Some(RiskMatch {
+                reason: "module is too large to scan safely".to_owned(),
+                severity: RiskSeverity::High,
+            });
+        }
         let text = String::from_utf8_lossy(&buffer);
         if let Some(risk_match) = match_rules(&rules, &text) {
             warn!("Risk rule hit in {name}: {}", risk_match.reason);
-            return Some(risk_match);
+            if risk_match.severity == RiskSeverity::Extreme {
+                return Some(risk_match);
+            }
+            if best
+                .as_ref()
+                .is_none_or(|current| risk_match.severity > current.severity)
+            {
+                best = Some(risk_match);
+            }
         }
     }
 
-    None
+    best
 }
 
 fn build_risk_block_message(severity: RiskSeverity, reason: &str) -> String {
@@ -335,11 +424,39 @@ mod tests {
     #[test]
     fn valid_remote_can_replace_corrupted_local() {
         let garbage = b"not json at all";
-        let remote = br#"{"hash":"abc","rules":[]}"#;
+        let remote = br#"{"hash":"abc","rules":[{"reason":"demo","severity":"low","patterns":["alpha"]}]}"#;
 
         assert!(should_update_risk_cache(garbage, remote));
         // Both corrupted: keep what we have rather than swapping garbage.
         assert!(!should_update_risk_cache(garbage, garbage));
+    }
+
+    #[test]
+    fn empty_rules_remote_never_replaces_cache() {
+        // The captive-portal/MITM answer that used to switch detection off.
+        let local = br#"{"hash":"abc","rules":[{"reason":"demo","severity":"extreme","patterns":["alpha"]}]}"#;
+        let empty = br#"{"hash":"def","rules":[]}"#;
+        assert!(!should_update_risk_cache(local, empty));
+        assert!(parse_valid_catalog(empty).is_none());
+    }
+
+    #[test]
+    fn match_rules_returns_highest_severity_not_first() {
+        let rules = vec![
+            CompiledRule {
+                reason: "low first".to_owned(),
+                severity: RiskSeverity::Low,
+                patterns: vec![tokenize_risk_text("alpha")],
+            },
+            CompiledRule {
+                reason: "extreme later".to_owned(),
+                severity: RiskSeverity::Extreme,
+                patterns: vec![tokenize_risk_text("beta")],
+            },
+        ];
+        let hit = match_rules(&rules, "alpha and beta").unwrap();
+        assert_eq!(hit.severity, RiskSeverity::Extreme);
+        assert_eq!(hit.reason, "extreme later");
     }
 
     #[test]

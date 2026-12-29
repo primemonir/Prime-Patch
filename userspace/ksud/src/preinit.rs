@@ -4,7 +4,7 @@
 
 use crate::{defs, restorecon::lsetfilecon, utils::ensure_dir_exists};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use log::{info, warn};
 
 use std::{
@@ -64,7 +64,11 @@ const fn round_up(size: u64) -> u64 {
     size.div_ceil(BLOCK) * BLOCK
 }
 
+const MAX_SCAN_DEPTH: usize = 16;
+const MAX_SCAN_ENTRIES: usize = 4096;
+
 fn scan(root: &Path, rel: &Path, out: &mut Vec<Entry>) -> Result<()> {
+    ensure_depth(rel)?;
     let dir = root.join(rel);
     let mut entries: Vec<_> = fs::read_dir(&dir)
         .with_context(|| format!("Failed to read {}", dir.display()))?
@@ -72,11 +76,24 @@ fn scan(root: &Path, rel: &Path, out: &mut Vec<Entry>) -> Result<()> {
         .collect();
     entries.sort_by_key(fs::DirEntry::file_name);
     for entry in entries {
+        ensure!(out.len() < MAX_SCAN_ENTRIES, "too many preinit entries");
         let rel = rel.join(entry.file_name());
-        let meta = entry.metadata()?;
+        // symlink_metadata, not metadata: a symlink inside preinit/ must not
+        // pull outside files/dirs into the pre-SELinux preinit area, and a
+        // symlink cycle must not recurse forever.
+        let meta = entry
+            .path()
+            .symlink_metadata()
+            .with_context(|| format!("Failed to stat {}", rel.display()))?;
         let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            bail!("symlink not allowed in preinit: {}", rel.display());
+        }
         if !file_type.is_dir() && !file_type.is_file() {
             bail!("unsupported file type: {}", rel.display());
+        }
+        if file_type.is_file() && meta.nlink() > 1 {
+            bail!("hardlink not allowed in preinit: {}", rel.display());
         }
         out.push(Entry {
             rel: rel.clone(),
@@ -89,6 +106,15 @@ fn scan(root: &Path, rel: &Path, out: &mut Vec<Entry>) -> Result<()> {
             scan(root, &rel, out)?;
         }
     }
+    Ok(())
+}
+
+fn ensure_depth(rel: &Path) -> Result<()> {
+    ensure!(
+        rel.components().count() <= MAX_SCAN_DEPTH,
+        "preinit path too deep: {}",
+        rel.display()
+    );
     Ok(())
 }
 
@@ -157,8 +183,24 @@ fn install(preinit_dir: &Path, id: &str, src: &Path, entries: &[Entry], con: &st
             fs::create_dir(&to).with_context(|| format!("Failed to create {}", to.display()))?;
         } else {
             let from = src.join(&entry.rel);
-            fs::copy(&from, &to).with_context(|| format!("Failed to copy {}", from.display()))?;
-            File::open(&to)?.sync_all()?;
+            // Re-check at copy time: the source may have been swapped for a
+            // symlink or grown since scan().
+            let meta = from
+                .symlink_metadata()
+                .with_context(|| format!("Failed to stat {}", from.display()))?;
+            ensure!(
+                meta.is_file() && !meta.file_type().is_symlink() && meta.len() == entry.size,
+                "preinit source changed since scan: {}",
+                from.display()
+            );
+            let mut source = File::open(&from)?;
+            let mut target = File::create(&to)?;
+            let copied = std::io::copy(
+                &mut std::io::Read::take(&mut source, entry.size + 1),
+                &mut target,
+            )?;
+            ensure!(copied == entry.size, "preinit copy size mismatch: {}", from.display());
+            target.sync_all()?;
         }
         secure(&to, entry.mode, con)?;
     }
@@ -196,11 +238,33 @@ fn same_copy(dst: &Path, src: &Path, entries: &[Entry]) -> bool {
             && want.mode & 0o755 == have.mode
             && (want.is_dir
                 || (want.size == have.size
-                    && matches!(
-                        (fs::read(src.join(&want.rel)), fs::read(dst.join(&have.rel))),
-                        (Ok(a), Ok(b)) if a == b
-                    )))
+                    && files_equal(&src.join(&want.rel), &dst.join(&have.rel), want.size)))
     })
+}
+
+/// Streaming equality with a hard size cap: neither file is ever read whole
+/// into memory, and a file that grew after scan() cannot OOM the compare.
+fn files_equal(a: &Path, b: &Path, size: u64) -> bool {
+    use std::io::Read as _;
+    let (Ok(mut fa), Ok(mut fb)) = (File::open(a), File::open(b)) else {
+        return false;
+    };
+    let mut remaining = size;
+    let mut buf_a = [0u8; 8192];
+    let mut buf_b = [0u8; 8192];
+    while remaining > 0 {
+        let want = remaining.min(buf_a.len() as u64) as usize;
+        if fa.read_exact(&mut buf_a[..want]).is_err()
+            || fb.read_exact(&mut buf_b[..want]).is_err()
+            || buf_a[..want] != buf_b[..want]
+        {
+            return false;
+        }
+        remaining -= want as u64;
+    }
+    // Both must end exactly here.
+    fa.read(&mut buf_a[..1]).is_ok_and(|n| n == 0)
+        && fb.read(&mut buf_b[..1]).is_ok_and(|n| n == 0)
 }
 
 fn read_manifest(path: &Path) -> HashMap<String, Vec<String>> {
@@ -294,11 +358,26 @@ pub fn sync(
     let mut candidates = Vec::new();
     for (id, module_dir) in modules {
         let src = module_dir.join(defs::MODULE_PREINIT_DIR);
+        if src
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            status.push(Status {
+                id: id.clone(),
+                state: STATE_ERROR,
+                message: "preinit dir is a symlink".to_owned(),
+            });
+            continue;
+        }
         if !src.is_dir() {
             continue;
         }
         let mut entries = Vec::new();
-        let scanned = if src.join(defs::PREINIT_CONF).is_file() {
+        let conf_is_file = src
+            .join(defs::PREINIT_CONF)
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink());
+        let scanned = if conf_is_file {
             scan(&src, Path::new(""), &mut entries)
         } else {
             Err(anyhow::anyhow!("{} not found", defs::PREINIT_CONF))

@@ -5,17 +5,17 @@ on:
       manager_package:
         description: 'manager package name'
         required: false
-        default: 'com.primemonir.primepatch'
+        default: ''
         type: string
       expected_manager_size:
         description: 'expected signature size'
         required: false
-        default: '0x31b'
+        default: ''
         type: string
       expected_manager_hash:
         description: 'expected signature hash'
         required: false
-        default: '706cfbd653324b7795980b1c387627d5b14c467e20f68b8270292806c4a4046b'
+        default: ''
         type: string
   workflow_dispatch:
 jobs:

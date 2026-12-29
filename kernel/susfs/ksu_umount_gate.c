@@ -3,8 +3,8 @@
 /* issue #34: the hide gates ask KernelSU whether it would umount modules for a uid, instead of the
  * old `uid >= 10000` proxy that hid from the manager and from su-granted apps too.
  *
- * The address is resolved ONCE, at load, by name through kallsyms (kernel/symbol_resolver.c) and kept
- * in a function pointer - it is not imported from kernelsu.ko, for two reasons:
+ * The address is resolved ONCE, at load, by name with symbol_get() and kept in a function
+ * pointer - it is not imported from kernelsu.ko, for two reasons:
  *
  *   - an import would have to be strong.  A __weak one is emitted as a GOT entry
  *     (R_AARCH64_ADR_GOT_PAGE + R_AARCH64_LD64_GOT_LO12_NC), and arm64's module relocator implements
@@ -15,18 +15,17 @@
  *     Nothing here depends on which loader ran the module or on the SELinux domain it ran in, so no
  *     loader-side detection is needed either.
  *
- * The answer is decided once, here, and the gates only read the flag afterwards.  Two consequences
- * worth knowing.  A KernelSU loaded AFTER this module is not noticed until this module is reloaded
- * (the warning below says so).  A KernelSU that is UNLOADED leaves the saved address dangling - a call
- * would jump into freed module text; the strong import this replaced had exactly the same exposure,
- * since nothing holds a reference for us either, so that is a known residual rather than a new one. */
+ * The answer is decided once, here, and the gates only read the flag afterwards.  Resolution is
+ * symbol_get(): only an EXPORT_SYMBOL'd predicate is accepted and a reference on the owning
+ * module is held until susfs_ksu_umount_gate_exit(), so kernelsu cannot be unloaded under the
+ * saved pointer.  A KernelSU loaded AFTER this module (or one that does not export the symbol)
+ * is not noticed until this module is reloaded; the uid >= 10000 fallback applies meanwhile. */
 
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/types.h>
 
 #include "ksu_umount_gate.h"
-#include "symbol_resolver.h"
 #include "susfs_log.h"
 
 #define KSU_UMOUNT_GATE_SYMBOL	"ksu_uid_should_umount"
@@ -52,20 +51,27 @@ bool __nocfi noinline susfs_ksu_umount_ask(uid_t uid)
 
 int susfs_ksu_umount_gate_init(void)
 {
-	unsigned long addr = ksu_kallsyms_lookup_name(KSU_UMOUNT_GATE_SYMBOL);
+	void *addr = __symbol_get(KSU_UMOUNT_GATE_SYMBOL);
 
 	if (!addr) {
 		susfs_ksu_umount_gate_off = true;
-		/* pr_warn, not SUSFS_LOGI: "issue #34's fix is not in effect on this device" is something an
-		 * operator has to be able to see, and the load is otherwise silent about it. */
-		pr_warn("susfs_guard_lkm: %s is not in kallsyms - the hide gates keep the uid >= 10000 rule, so issue #34's fix (hiding follows KernelSU's exclusion list) is NOT in effect here.  A KernelSU loaded after this module needs this module reloaded to be picked up.\n",
+		pr_warn("susfs_guard_lkm: %s is not exported - the hide gates keep the uid >= 10000 rule, so issue #34's fix (hiding follows KernelSU's exclusion list) is NOT in effect here.  A KernelSU loaded after this module needs this module reloaded to be picked up.\n",
 			KSU_UMOUNT_GATE_SYMBOL);
 		return 0;
 	}
 
 	ksu_uid_should_umount_fn = (bool (*)(uid_t))addr;
 	susfs_ksu_umount_gate_off = false;	/* only now is there something to ask */
-	SUSFS_LOGI("ksu_umount_gate: resolved %s at %px - the hide gates now answer KernelSU (issue #34)\n",
-		   KSU_UMOUNT_GATE_SYMBOL, (void *)addr);
+	SUSFS_LOGI("ksu_umount_gate: resolved %s at %px (module reference held) - the hide gates now answer KernelSU (issue #34)\n",
+		   KSU_UMOUNT_GATE_SYMBOL, addr);
 	return 0;
+}
+
+void susfs_ksu_umount_gate_exit(void)
+{
+	WRITE_ONCE(susfs_ksu_umount_gate_off, true);
+	if (ksu_uid_should_umount_fn) {
+		ksu_uid_should_umount_fn = NULL;
+		__symbol_put(KSU_UMOUNT_GATE_SYMBOL);
+	}
 }

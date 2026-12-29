@@ -65,20 +65,34 @@ pub fn get_apk_signature(apk: &str) -> Result<(u32, String)> {
     let mut v3_signing_exist = false;
     let mut v3_1_signing_exist = false;
 
-    loop {
+    // Pairs live between the leading size field and the 24-byte footer
+    // (trailing size + magic). Every pair must fit exactly inside that
+    // region and the cursor only ever moves forward to the next pair, so a
+    // crafted size can neither loop forever nor seek outside the block.
+    let block_size = u64::from_le_bytes(size_of_block);
+    let pairs_end = block_head
+        .checked_add(8)
+        .and_then(|start| start.checked_add(block_size.checked_sub(24)?))
+        .ok_or_else(|| anyhow::anyhow!("not a signed apk"))?;
+    let mut cursor = f.stream_position()?;
+    while cursor < pairs_end {
+        ensure!(pairs_end - cursor >= 12, "truncated signing block pair");
+        f.read_exact(&mut size8)?; // pair size (id + value)
+        let pair_size = u64::from_le_bytes(size8);
+        ensure!(pair_size >= 4, "signing block pair too small");
+        ensure!(
+            pair_size <= pairs_end - cursor - 8,
+            "signing block pair overruns signing block"
+        );
+        let pair_end = cursor + 8 + pair_size;
+
         let mut id = [0u8; 4];
-        let mut offset = 4u32;
-
-        f.read_exact(&mut size8)?; // sequence length
-        if size8 == size_of_block {
-            break;
-        }
-
-        f.read_exact(&mut id)?; // id
-
+        f.read_exact(&mut id)?;
         let id = u32::from_le_bytes(id);
         if id == 0x7109_871a_u32 {
-            v2_signing = Some(calc_cert_sha256(&mut f, &mut size4, &mut offset)?);
+            ensure!(v2_signing.is_none(), "duplicate v2 signing block pair");
+            let remaining = pair_end - f.stream_position()?;
+            v2_signing = Some(calc_cert_sha256(&mut f, remaining)?);
         } else if id == 0xf053_68c0_u32 {
             // v3 signature scheme
             v3_signing_exist = true;
@@ -87,10 +101,10 @@ pub fn get_apk_signature(apk: &str) -> Result<(u32, String)> {
             v3_1_signing_exist = true;
         }
 
-        f.seek(SeekFrom::Current(
-            i64::from_le_bytes(size8) - i64::from(offset),
-        ))?;
+        f.seek(SeekFrom::Start(pair_end))?;
+        cursor = pair_end;
     }
+    ensure!(cursor == pairs_end, "signing block pairs do not fill the block");
 
     if v3_signing_exist || v3_1_signing_exist {
         return Err(anyhow::anyhow!("Unexpected v3 signature found!"));
@@ -99,29 +113,43 @@ pub fn get_apk_signature(apk: &str) -> Result<(u32, String)> {
     v2_signing.ok_or_else(|| anyhow::anyhow!("No signature found!"))
 }
 
-fn calc_cert_sha256(
-    f: &mut std::fs::File,
-    size4: &mut [u8; 4],
-    offset: &mut u32,
-) -> Result<(u32, String)> {
-    f.read_exact(size4)?; // signer-sequence length
-    f.read_exact(size4)?; // signer length
-    f.read_exact(size4)?; // signed data length
-    *offset += 0x4 * 3;
+/// Upper bound for a single signing certificate; real ones are ~1 KiB.
+const MAX_CERT_LEN: u32 = 1024 * 1024;
 
-    f.read_exact(size4)?; // digests-sequence length
-    let pos = u32::from_le_bytes(*size4); // skip digests
-    f.seek(SeekFrom::Current(i64::from(pos)))?;
-    *offset += 0x4 + pos;
+/// Walk the v2 signer structure inside one signing-block pair. `remaining`
+/// is the pair's byte budget: every length field is checked against it
+/// before seeking or allocating, so a crafted APK cannot drive a huge
+/// allocation or a seek outside the pair. Note this only extracts the
+/// certificate hash; it does not verify the signature.
+fn calc_cert_sha256(f: &mut std::fs::File, mut remaining: u64) -> Result<(u32, String)> {
+    fn read_u32(f: &mut std::fs::File, remaining: &mut u64) -> Result<u32> {
+        ensure!(*remaining >= 4, "truncated v2 signing data");
+        let mut buf = [0u8; 4];
+        f.read_exact(&mut buf)?;
+        *remaining -= 4;
+        Ok(u32::from_le_bytes(buf))
+    }
 
-    f.read_exact(size4)?; // certificates length
-    f.read_exact(size4)?; // certificate length
-    *offset += 0x4 * 2;
+    read_u32(f, &mut remaining)?; // signer-sequence length
+    read_u32(f, &mut remaining)?; // signer length
+    read_u32(f, &mut remaining)?; // signed data length
 
-    let cert_len = u32::from_le_bytes(*size4);
+    let digests_len = u64::from(read_u32(f, &mut remaining)?);
+    ensure!(digests_len <= remaining, "digests overrun v2 signing pair");
+    f.seek(SeekFrom::Current(
+        i64::try_from(digests_len).map_err(|_| anyhow::anyhow!("digests too large"))?,
+    ))?;
+    remaining -= digests_len;
+
+    read_u32(f, &mut remaining)?; // certificates-sequence length
+    let cert_len = read_u32(f, &mut remaining)?;
+    ensure!(cert_len <= MAX_CERT_LEN, "certificate too large: {cert_len}");
+    ensure!(
+        u64::from(cert_len) <= remaining,
+        "certificate overruns v2 signing pair"
+    );
     let mut cert: Vec<u8> = vec![0; cert_len as usize];
     f.read_exact(&mut cert)?;
-    *offset += cert_len;
 
     Ok((cert_len, sha256::digest(&cert)))
 }
@@ -322,5 +350,33 @@ mod tests {
             error.contains("not a signed apk"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn rejects_duplicate_v2_pair() {
+        let certificate = vec![0xA5u8; 16];
+        let pair = signing_pair(SCHEME_V2, &v2_pair_value(&certificate, 0));
+        let apk = build_apk(&[pair.clone(), pair], &[]);
+        assert!(parse(&apk).is_err());
+    }
+
+    #[test]
+    fn rejects_oversized_certificate_length() {
+        // cert_len claims ~4 GiB inside a tiny pair: must error, not allocate.
+        let mut value = v2_pair_value(&[0xA5u8; 16], 0);
+        let cert_len_idx = value.len() - 16 - 4;
+        value[cert_len_idx..cert_len_idx + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let apk = build_apk(&[signing_pair(SCHEME_V2, &value)], &[]);
+        assert!(parse(&apk).is_err());
+    }
+
+    #[test]
+    fn rejects_pair_size_that_would_not_advance() {
+        // Pair size 0 used to seek backwards and loop forever.
+        let mut pair = Vec::new();
+        pair.extend_from_slice(&0u64.to_le_bytes());
+        pair.extend_from_slice(&SCHEME_V2.to_le_bytes());
+        let apk = build_apk(&[pair], &[]);
+        assert!(parse(&apk).is_err());
     }
 }

@@ -48,6 +48,80 @@ import java.util.*
 
 private const val BUSYBOX = "/data/adb/ksu/bin/busybox"
 
+private const val MAX_RESTORE_TAR_BYTES = 2L * 1024 * 1024 * 1024
+private const val MAX_RESTORE_EXTRACTED_BYTES = 4L * 1024 * 1024 * 1024
+private const val MAX_RESTORE_TAR_ENTRIES = 20_000
+private val SAFE_RESTORE_MODULE_ID = Regex("^[A-Za-z][A-Za-z0-9._-]*$")
+
+/** Stream [uri] into [tmpPath], refusing anything over the restore size cap. */
+private fun copyRestoreTarToTmp(uri: Uri, tmpPath: String): Boolean {
+    return try {
+        val input = ksuApp.contentResolver.openInputStream(uri) ?: return false
+        input.use { source ->
+            SuFile(tmpPath).newOutputStream().use { out ->
+                val buffer = ByteArray(64 * 1024)
+                var total = 0L
+                while (true) {
+                    val read = source.read(buffer)
+                    if (read < 0) break
+                    total += read
+                    if (total > MAX_RESTORE_TAR_BYTES) return false
+                    out.write(buffer, 0, read)
+                }
+            }
+        }
+        SuFile(tmpPath).length() > 0L
+    } catch (e: Exception) {
+        e.printStackTrace()
+        false
+    }
+}
+
+/**
+ * Validate every entry of the tar at [tmpPath] before any root extraction:
+ * no absolute paths, no ".." segments, no symlink/hardlink/device/fifo
+ * entries, bounded entry count and total extracted size. When
+ * [allowlistOnly] is set the only permitted entry is ".allowlist";
+ * otherwise every top-level entry must be a module id directory that
+ * contains a module.prop.
+ */
+private fun isSafeRestoreTar(tmpPath: String, allowlistOnly: Boolean): Boolean {
+    val names = ShellUtils.fastCmd("$BUSYBOX tar -tf '$tmpPath'")
+        .lines().filter { it.isNotEmpty() }
+    if (names.isEmpty() || names.size > MAX_RESTORE_TAR_ENTRIES) return false
+
+    val verbose = ShellUtils.fastCmd("$BUSYBOX tar -tvf '$tmpPath'")
+        .lines().filter { it.isNotEmpty() }
+    if (verbose.size != names.size) return false
+    var extractedBytes = 0L
+    for (line in verbose) {
+        // Only regular files and directories may be restored as root.
+        if (line.firstOrNull() !in setOf('-', 'd')) return false
+        val size = line.split(Regex("\\s+")).getOrNull(2)?.toLongOrNull() ?: return false
+        extractedBytes += size
+        if (extractedBytes > MAX_RESTORE_EXTRACTED_BYTES) return false
+    }
+
+    val moduleIds = mutableSetOf<String>()
+    val modulesWithProp = mutableSetOf<String>()
+    for (rawName in names) {
+        var name = rawName
+        while (name.startsWith("./")) name = name.removePrefix("./")
+        if (name.isEmpty() || name.startsWith("/") || name.contains('\u0000')) return false
+        val segments = name.trimEnd('/').split('/')
+        if (segments.any { it.isEmpty() || it == "." || it == ".." }) return false
+        if (allowlistOnly) {
+            if (name != ".allowlist") return false
+        } else {
+            val id = segments.first()
+            if (!SAFE_RESTORE_MODULE_ID.matches(id)) return false
+            moduleIds += id
+            if (segments.size == 2 && segments[1] == "module.prop") modulesWithProp += id
+        }
+    }
+    return allowlistOnly || (moduleIds.isNotEmpty() && moduleIds == modulesWithProp)
+}
+
 /**
  * Backs up /data/adb/modules as a tar into [destUri].
  * Tar is written to cacheDir, streamed to the user-chosen URI, then deleted.
@@ -107,54 +181,61 @@ private suspend fun backupAllowlistToUri(uri: Uri): Boolean = withContext(Dispat
 
 /**
  * Restores modules from a tar at [srcUri].
- * URI is streamed into cacheDir, extracted, then the tmp file is deleted.
+ * URI is streamed into cacheDir, every tar entry is validated, extraction
+ * happens in a staging directory under modules_update, and only validated
+ * module directories are moved into place.
  */
 private suspend fun restoreModulesFromUri(uri: Uri): Boolean = withContext(Dispatchers.IO) {
     val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
     val tmpPath   = "${ksuApp.cacheDir}/modules_restore_$timestamp.tar"
+    val staging   = "/data/adb/modules_update/.prime_restore_staging_$timestamp"
 
     try {
-        ksuApp.contentResolver.openInputStream(uri)?.use { input ->
-            SuFile(tmpPath).newOutputStream().use { out ->
-                input.copyTo(out)
-            }
+        if (!copyRestoreTarToTmp(uri, tmpPath)) return@withContext false
+        if (!isSafeRestoreTar(tmpPath, allowlistOnly = false)) return@withContext false
+
+        val extractCmd = "mkdir -p '$staging' && $BUSYBOX tar -xpf '$tmpPath' -C '$staging'"
+        if (!ShellUtils.fastCmdResult(extractCmd)) return@withContext false
+
+        val staged = SuFile(staging).listFiles()?.map { it.name } ?: return@withContext false
+        if (staged.isEmpty() || staged.any { !SAFE_RESTORE_MODULE_ID.matches(it) }) {
+            return@withContext false
         }
-    } catch (e: Exception) {
-        e.printStackTrace()
-        return@withContext false
+        for (id in staged) {
+            val moveCmd = "rm -rf '/data/adb/modules_update/$id' && " +
+                "mv '$staging/$id' '/data/adb/modules_update/$id'"
+            if (!ShellUtils.fastCmdResult(moveCmd)) return@withContext false
+        }
+        true
+    } finally {
+        SuFile(tmpPath).delete()
+        ShellUtils.fastCmdResult("rm -rf '$staging'")
     }
-
-    val extractCmd = "mkdir -p '/data/adb/modules_update' && $BUSYBOX tar -xpf '$tmpPath' -C /data/adb/modules_update"
-    val result = ShellUtils.fastCmdResult(extractCmd)
-
-    SuFile(tmpPath).delete()
-    return@withContext result
 }
 
 /**
  * Restores allowlist from a tar at [srcUri].
- * URI is streamed into cacheDir, extracted, then the tmp file is deleted.
+ * Only a tar whose single entry is ".allowlist" is accepted; extraction
+ * happens in a staging directory and the file is then moved into place.
  */
 private suspend fun restoreAllowlistFromUri(uri: Uri): Boolean = withContext(Dispatchers.IO) {
     val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
     val tmpPath   = "${ksuApp.cacheDir}/allowlist_restore_$timestamp.tar"
+    val staging   = "/data/adb/ksu/.prime_restore_staging_$timestamp"
 
     try {
-        ksuApp.contentResolver.openInputStream(uri)?.use { input ->
-            SuFile(tmpPath).newOutputStream().use { out ->
-                input.copyTo(out)
-            }
-        }
-    } catch (e: Exception) {
-        e.printStackTrace()
-        return@withContext false
+        if (!copyRestoreTarToTmp(uri, tmpPath)) return@withContext false
+        if (!isSafeRestoreTar(tmpPath, allowlistOnly = true)) return@withContext false
+
+        val extractCmd = "mkdir -p '$staging' && $BUSYBOX tar -xpf '$tmpPath' -C '$staging'"
+        if (!ShellUtils.fastCmdResult(extractCmd)) return@withContext false
+        if (!SuFile("$staging/.allowlist").isFile) return@withContext false
+
+        ShellUtils.fastCmdResult("mv -f '$staging/.allowlist' '/data/adb/ksu/.allowlist'")
+    } finally {
+        SuFile(tmpPath).delete()
+        ShellUtils.fastCmdResult("rm -rf '$staging'")
     }
-
-    val extractCmd = "$BUSYBOX tar -xpf '$tmpPath' -C /data/adb/ksu"
-    val result = ShellUtils.fastCmdResult(extractCmd)
-
-    SuFile(tmpPath).delete()
-    return@withContext result
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

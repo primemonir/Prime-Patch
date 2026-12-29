@@ -211,7 +211,7 @@ fn catch_bootlog(logname: &str, command: &[&str]) -> Result<()> {
     args.extend_from_slice(command);
     // timeout -s 9 30s logcat > boot.log
     let result = unsafe {
-        std::process::Command::new("timeout")
+        std::process::Command::new("/system/bin/timeout")
             .process_group(0)
             .pre_exec(|| {
                 utils::switch_cgroups();

@@ -46,7 +46,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 @SuppressLint("SetJavaScriptEnabled")
 class WebUIActivity : FragmentActivity() {
 
-    private lateinit var webviewInterface: WebViewInterface
+    private var webviewInterface: WebViewInterface? = null
+    private var webUiStarted = false
+    private var moduleDirPath: String = ""
     private val rootShell by lazy { createRootShell(true) }
     private var webView: WebView? = null
     private lateinit var container: FrameLayout
@@ -185,6 +187,7 @@ class WebUIActivity : FragmentActivity() {
         WebView.setWebContentsDebuggingEnabled(developerOptionsEnabled && enableWebDebugging)
 
         val moduleDir = "/data/adb/modules/$moduleId"
+        moduleDirPath = moduleDir
         val webRoot = File("$moduleDir/webroot")
 
         insets = Insets(0, 0, 0, 0)
@@ -241,11 +244,6 @@ class WebUIActivity : FragmentActivity() {
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             settings.javaScriptCanOpenWindowsAutomatically = false
             settings.setSupportMultipleWindows(false)
-
-            addJavascriptInterface(
-                WebViewInterface(this@WebUIActivity, this, moduleDir),
-                "ksu"
-            )
 
             webChromeClient = object : WebChromeClient() {
 
@@ -361,7 +359,6 @@ class WebUIActivity : FragmentActivity() {
                 }
             }
 
-            loadUrl("https://mui.kernelsu.org/index.html")
         }
 
         setupWebUIBackHandler()
@@ -394,6 +391,9 @@ class WebUIActivity : FragmentActivity() {
 
         setContentView(container)
 
+        // The JS root bridge and page load wait until the app is unlocked.
+        startWebUiIfUnlocked()
+
         // coroutine-safe inset wait
         if (insets == Insets(0, 0, 0, 0)) {
             lifecycleScope.launch {
@@ -408,6 +408,23 @@ class WebUIActivity : FragmentActivity() {
             }
         }
     }
+    /**
+     * Attach the privileged JS bridge and load the module page, but only
+     * once the biometric lock (when enabled) has been passed. While locked
+     * the WebView stays paused so already-loaded JS cannot run root commands.
+     */
+    private fun startWebUiIfUnlocked() {
+        if (appLockState) return
+        val view = webView ?: return
+        view.onResume()
+        if (webUiStarted) return
+        webUiStarted = true
+        val bridge = WebViewInterface(this, view, moduleDirPath)
+        webviewInterface = bridge
+        view.addJavascriptInterface(bridge, "ksu")
+        view.loadUrl("https://mui.kernelsu.org/index.html")
+    }
+
     private fun setupWebUIBackHandler() {
         val backCallback = object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -507,6 +524,7 @@ class WebUIActivity : FragmentActivity() {
             if (!com.rifsxd.ksunext.ui.util.AppLockManager.shouldPrompt(timeout)) {
                 appLockState = false
                 if (::lockOverlay.isInitialized) lockOverlay.visibility = android.view.View.GONE
+                startWebUiIfUnlocked()
                 return
             }
 
@@ -531,6 +549,7 @@ class WebUIActivity : FragmentActivity() {
                             appLockState = false
                             if (::lockOverlay.isInitialized) lockOverlay.visibility = android.view.View.GONE
                             com.rifsxd.ksunext.ui.util.AppLockManager.unlock()
+                            startWebUiIfUnlocked()
                         },
                         onError = {
                             isPromptShowing = false
@@ -541,6 +560,7 @@ class WebUIActivity : FragmentActivity() {
             }
         } else {
             if (::lockOverlay.isInitialized) lockOverlay.visibility = android.view.View.GONE
+            startWebUiIfUnlocked()
         }
     }
 
@@ -555,6 +575,9 @@ class WebUIActivity : FragmentActivity() {
         val prefs = getSharedPreferences("settings", MODE_PRIVATE)
         if (prefs.getBoolean("enable_biometric_lock", false)) {
             appLockState = true
+            // Freeze page JS until the next unlock; the bridge must not run
+            // root commands behind the lock overlay.
+            webView?.onPause()
         }
     }
 
@@ -566,16 +589,20 @@ class WebUIActivity : FragmentActivity() {
     }
 
     override fun onDestroy() {
-        webView?.apply {
-            stopLoading()
-            removeAllViews()
-            destroy()
+        // Each cleanup step isolated: one failure must not skip the rest.
+        runCatching {
+            webView?.apply {
+                stopLoading()
+                removeJavascriptInterface("ksu")
+                removeAllViews()
+                destroy()
+            }
         }
         webView = null
+        runCatching { webviewInterface?.destroy() }
+        webviewInterface = null
         runCatching {
-            webviewInterface.destroy()
-            webView?.destroy()
-            rootShell?.close()
+            if (::rootShell.isInitialized()) rootShell.close()
         }
         super.onDestroy()
     }

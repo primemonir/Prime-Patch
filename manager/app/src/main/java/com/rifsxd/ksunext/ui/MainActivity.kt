@@ -53,6 +53,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.unit.Velocity
 import androidx.lifecycle.lifecycleScope
 import kotlin.math.abs
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import com.ramcosta.composedestinations.DestinationsNavHost
 import com.ramcosta.composedestinations.animations.NavHostAnimatedDestinationStyle
@@ -246,7 +247,10 @@ class MainActivity : FragmentActivity() {
         } catch (_: Exception) {}
 
         val isManager = Natives.isManager
-        if (isManager) install()
+        if (isManager) {
+            // Root shell work must not block the main thread during startup.
+            lifecycleScope.launch(Dispatchers.IO) { install() }
+        }
 
         if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
             intent.extras?.clear()
@@ -334,6 +338,13 @@ class MainActivity : FragmentActivity() {
                                 )
                             }
                         }
+                    } else if (appLockState.value) {
+                        // Locked: do not compose the NavHost at all, so no
+                        // screen effects/navigation run behind the lock.
+                        Box(
+                            modifier = Modifier.fillMaxSize()
+                                .background(MaterialTheme.colorScheme.background)
+                        )
                     } else {
                         val navController = rememberNavController()
                         val snackBarHostState = remember { SnackbarHostState() }

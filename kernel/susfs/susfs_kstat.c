@@ -2141,14 +2141,14 @@ int susfs_kstat_init(void)
 		pr_warn("kstat: %d of %u entries installed (the log above names the rest)\n",
 			kstat_hooks_armed, (unsigned int)ARRAY_SIZE(kstat_hooks));
 
-	/* 0777 is deliberate, not an oversight.  inode_permission() runs the DAC check BEFORE
+	/* 0666 is deliberate, not an oversight.  inode_permission() runs the DAC check BEFORE
 	 * security_inode_permission(), so a node the app cannot open hands it EACCES - "this exists,
-	 * you may not read it" - instead of the ENOENT sus_path is supposed to produce.  0777 lets DAC
+	 * you may not read it" - instead of the ENOENT sus_path is supposed to produce.  0666 lets DAC
 	 * pass and leaves the answer to sus_path's LSM layer, which then becomes the ONLY thing
 	 * between an app and a world-writable control node - so without that layer the node is not
 	 * created at all, see susfs_control_node_allowed(). */
 	if (susfs_control_node_allowed()) {
-		kstat_proc_entry = proc_create("susfs_kstat", 0777, NULL,
+		kstat_proc_entry = proc_create("susfs_kstat", 0666, NULL,
 					       &kstat_proc_ops);
 		if (!kstat_proc_entry)
 			pr_warn("proc_create(susfs_kstat) failed\n");
@@ -2261,7 +2261,7 @@ static int kstat_proc_show(struct seq_file *m, void *v)
 
 static int kstat_proc_open(struct inode *inode, struct file *file)
 {
-	/* root-only, like kstat_proc_open() above - 0777 is deliberate (see susfs_kstat_init()) */
+	/* root-only, like kstat_proc_open() above - 0666 is deliberate (see susfs_kstat_init()) */
 	if (!susfs_control_visible())
 		return -ENOENT;
 	return single_open(file, kstat_proc_show, NULL);

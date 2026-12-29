@@ -55,8 +55,13 @@ is_mounted() {
 abort() {
   ui_print "$1"
   $BOOTMODE || recovery_cleanup
-  [ ! -z $MODPATH ] && rm -rf $MODPATH
-  rm -rf $TMPDIR
+  # Only ever delete a module dir under the module roots, never whatever a
+  # crafted MODID/MODPATH might point at.
+  case "$MODPATH" in
+    *..*) ;;
+    /data/adb/modules/*|/data/adb/modules_update/*) rm -rf "$MODPATH" ;;
+  esac
+  [ -n "$TMPDIR" ] && rm -rf "$TMPDIR"
   exit 1
 }
 
@@ -292,19 +297,21 @@ check_managed_features() {
 }
 
 set_perm() {
-  chown $2:$3 $1 || return 1
-  chmod $4 $1 || return 1
+  # Never follow a symlink out of the module dir with chown/chmod/chcon.
+  [ -L "$1" ] && return 0
+  chown "$2:$3" "$1" || return 1
+  chmod "$4" "$1" || return 1
   local CON=$5
-  [ -z $CON ] && CON=u:object_r:system_file:s0
-  chcon $CON $1 || return 1
+  [ -z "$CON" ] && CON=u:object_r:system_file:s0
+  chcon "$CON" "$1" || return 1
 }
 
 set_perm_recursive() {
-  find $1 -type d 2>/dev/null | while read dir; do
-    set_perm $dir $2 $3 $4 $6
+  find "$1" -type d 2>/dev/null | while read dir; do
+    set_perm "$dir" "$2" "$3" "$4" "$6"
   done
-  find $1 -type f -o -type l 2>/dev/null | while read file; do
-    set_perm $file $2 $3 $5 $6
+  find "$1" -type f 2>/dev/null | while read file; do
+    set_perm "$file" "$2" "$3" "$5" "$6"
   done
 }
 
@@ -355,10 +362,10 @@ handle_partition() {
 
 # Require OUTFD, ZIPFILE to be set
 install_module() {
-  rm -rf $TMPDIR
-  mkdir -p $TMPDIR
-  chcon u:object_r:system_file:s0 $TMPDIR
-  cd $TMPDIR
+  rm -rf "$TMPDIR"
+  mkdir -p "$TMPDIR"
+  chcon u:object_r:system_file:s0 "$TMPDIR"
+  cd "$TMPDIR"
 
   mount_partitions
   api_level_arch_detect
@@ -380,14 +387,20 @@ install_module() {
   MODID=`grep_prop id $TMPDIR/module.prop`
   MODNAME=`grep_prop name $TMPDIR/module.prop`
   MODAUTH=`grep_prop author $TMPDIR/module.prop`
+  # Re-validate here, not only in ksud: MODID feeds rm -rf below, so it must
+  # be a plain module id no matter which module.prop unzip handed us.
+  case "$MODID" in
+    ''|[!a-zA-Z0-9]*|*/*|*..*|*[!a-zA-Z0-9._-]*|internal.*)
+      abort "! Invalid module id: $MODID" ;;
+  esac
   MODPATH=$MODULEROOT/$MODID
 
   # Check managed features
   check_managed_features $TMPDIR/module.prop
 
   # Create mod paths
-  rm -rf $MODPATH
-  mkdir -p $MODPATH
+  rm -rf "$MODPATH"
+  mkdir -p "$MODPATH"
 
   if is_legacy_script; then
     unzip -oj "$ZIPFILE" module.prop install.sh uninstall.sh 'common/*' -d $TMPDIR >&2
@@ -448,10 +461,10 @@ install_module() {
   handle_partition odm
 
   if $BOOTMODE; then
-    mktouch $NVBASE/modules/$MODID/update
-    rm -rf $NVBASE/modules/$MODID/remove 2>/dev/null
-    rm -rf $NVBASE/modules/$MODID/disable 2>/dev/null
-    cp -af $MODPATH/module.prop $NVBASE/modules/$MODID/module.prop
+    mktouch "$NVBASE/modules/$MODID/update"
+    rm -rf "$NVBASE/modules/$MODID/remove" 2>/dev/null
+    rm -rf "$NVBASE/modules/$MODID/disable" 2>/dev/null
+    cp -af "$MODPATH/module.prop" "$NVBASE/modules/$MODID/module.prop"
 
     # Tell ksud to apply the module right away
     if [ "$MODULE_HOT_INSTALL_REQUEST" = "true" ]; then
@@ -469,7 +482,7 @@ install_module() {
 
   cd /
   $BOOTMODE || recovery_cleanup
-  rm -rf $TMPDIR
+  rm -rf "$TMPDIR"
 
   ui_print "- Done"
 }

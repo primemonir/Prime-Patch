@@ -14,6 +14,8 @@
 #include <linux/version.h>
 #include <linux/sched/task_stack.h>
 #include <linux/ptrace.h>
+#include <linux/sched/signal.h>
+#include <linux/thread_info.h>
 
 #include "arch.h"
 #include "policy/allowlist.h"
@@ -221,15 +223,38 @@ static long ksu_handle_execve_sucompat_common(const char __user **filename_user,
 	regs->__PT_PARM2_REG = empty_user_path();
 	PT_REGS_SYSCALL_PARM1(regs) = tmp_fd;
 
+	/* Escape is a no-op for an already-root task and under
+	 * TIF_KSU_DISABLE_ESCAPE_WITH_ROOT; only a real escape (uid/caps/domain
+	 * may all change, even at the same uid) must fail closed below. */
+	bool escape_is_noop = current_uid().val == 0 ||
+			      test_thread_flag(TIF_KSU_DISABLE_ESCAPE_WITH_ROOT);
+
 	ret = escape_with_root_profile();
-	if (ret) {
-		pr_err("escape_with_root_profile failed: %ld\n", ret);
-	}
 	ksu_sulog_emit_pending(pending_sucompat, ret, GFP_KERNEL);
+	if (ret) {
+		/* Escape failed before commit_creds(): do not exec ksud with the
+		 * caller's creds, and do not fall through to the original su. */
+		pr_err("escape_with_root_profile failed: %ld\n", ret);
+		ksu_close_fd(tmp_fd);
+		PT_REGS_SYSCALL_PARM1(regs) = orig_regs[0];
+		regs->__PT_PARM2_REG = orig_regs[1];
+		regs->__PT_PARM3_REG = orig_regs[2];
+		regs->__PT_SYSCALL_PARM4_REG = orig_regs[3];
+		regs->__PT_PARM5_REG = orig_regs[4];
+		return ret;
+	}
 
 	ret = ksu_syscall_table[__NR_execveat](regs);
 	if (ret < 0) {
 		ksu_close_fd(tmp_fd);
+		if (!escape_is_noop) {
+			/* Creds are already escaped (root profile, seccomp off) and
+			 * cannot be reverted. Never return to userspace like this:
+			 * SIGKILL is delivered on the syscall-exit path, before the
+			 * task runs another userspace instruction. */
+			pr_err("ksud exec failed after root escape: %ld, killing task\n", ret);
+			force_sig(SIGKILL);
+		}
 		PT_REGS_SYSCALL_PARM1(regs) = orig_regs[0];
 		regs->__PT_PARM2_REG = orig_regs[1];
 		regs->__PT_PARM3_REG = orig_regs[2];

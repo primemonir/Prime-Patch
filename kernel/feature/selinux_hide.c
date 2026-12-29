@@ -571,15 +571,22 @@ void __init ksu_selinux_hide_init()
 void __exit ksu_selinux_hide_exit()
 {
     mutex_lock(&selinux_hide_mutex);
-    if (ksu_selinux_hide_running) {
-        ksu_selinux_hide_disable();
-        ksu_selinux_hide_running = false;
-    }
+    ksu_selinux_hide_enabled = false;
+    /* Unconditional, not only when running: hook_selinux_status_open() is
+     * installed at init even if the feature was never enabled, and
+     * ksu_selinux_hide_unhook() only restores slots that are still patched
+     * (orig_* non-NULL), so this cannot double-restore. Leaving any slot
+     * patched would jump into freed module text after unload. */
+    ksu_selinux_hide_unhook();
+    ksu_selinux_hide_running = false;
     mutex_unlock(&selinux_hide_mutex);
     ksu_unregister_feature_handler(KSU_FEATURE_SELINUX_HIDE);
+    /* fake_status is deliberately NOT freed: an already-open status fd
+     * holds it in private_data (and may have it mmap'ed) with no reference
+     * we can drop, so freeing it here is a use-after-free. One leaked page
+     * per unload is the safe price; the pointer is cleared so a reload
+     * allocates a fresh page. */
     mutex_lock(&selinux_state.status_lock);
-    if (fake_status)
-        __free_page(fake_status);
     fake_status = NULL;
     mutex_unlock(&selinux_state.status_lock);
 }

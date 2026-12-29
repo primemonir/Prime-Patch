@@ -90,6 +90,26 @@ void apply_kernelsu_rules()
 
     db = &pol->policydb;
 
+    /*
+     * DESIGN / THREAT MODEL - ksu domain is intentionally unconstrained:
+     * permissive + "allow ksu ALL ALL ALL" below means SELinux is NOT a
+     * barrier for any process that reaches the ksu domain; the barrier is
+     * who can enter it (allowlist profile / manager / ksud, see
+     * escape_with_root_profile and the supercall permission table).
+     * "allow domain ksu_file ALL ALL" likewise makes ksu_file a shared
+     * channel, not a protected label. This mirrors upstream KernelSU:
+     * ksud and modules perform arbitrary system operations that a narrow
+     * policy would break in ways only visible on-device.
+     *
+     * Safe narrowing path (needs device verification per step, do not
+     * flip blind): 1) drop ksu_permissive (allow-all already grants the
+     * accesses; permissive additionally waives MLS/bounds constraints),
+     * collect AVC denials across boot/module/su flows; 2) replace
+     * domain->ksu_file ALL with the classes/perms actually used;
+     * 3) only then enumerate ksu->ALL allows. Until a step is verified
+     * on device, the permissive/allow-all default stays so root flows
+     * do not silently break.
+     */
     ksu_type(db, KERNEL_SU_DOMAIN, "domain");
     ksu_permissive(db, KERNEL_SU_DOMAIN);
     ksu_typeattribute(db, KERNEL_SU_DOMAIN, "mlstrustedsubject");

@@ -43,6 +43,29 @@ private val SAFE_PACKAGE_NAME = Regex("^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+$")
 /** Quote one value for a POSIX shell command; never interpolate raw user/file data. */
 private fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
+/** Cap for on-screen flash/action logs: keeps saved state and recomposition bounded. */
+const val MAX_LOG_CHARS = 256 * 1024
+
+fun appendCappedLog(current: String, addition: String): String {
+    if (addition.isEmpty()) return current
+    val tail = if (addition.length > MAX_LOG_CHARS) addition.takeLast(MAX_LOG_CHARS) else addition
+    if (current.length + tail.length <= MAX_LOG_CHARS) return current + tail
+    val combined = (current + tail).takeLast(MAX_LOG_CHARS)
+    val firstNewline = combined.indexOf('\n')
+    return if (firstNewline in 0 until combined.length - 1) {
+        combined.substring(firstNewline + 1)
+    } else {
+        combined
+    }
+}
+
+fun appendCappedLog(builder: StringBuilder, addition: String) {
+    builder.append(addition)
+    if (builder.length > MAX_LOG_CHARS) {
+        builder.delete(0, builder.length - MAX_LOG_CHARS)
+    }
+}
+
 private fun getKsuDaemonPath(): String {
     return ksuApp.applicationInfo.nativeLibraryDir + File.separator + "libksud.so"
 }
@@ -156,10 +179,14 @@ fun getSuperuserCount(): Int {
 }
 
 fun toggleModule(id: String, enable: Boolean): Boolean {
+    if (!SAFE_MODULE_ID.matches(id)) {
+        Log.w(TAG, "Refusing toggle for invalid module id")
+        return false
+    }
     val cmd = if (enable) {
-        "module enable $id"
+        "module enable ${shellQuote(id)}"
     } else {
-        "module disable $id"
+        "module disable ${shellQuote(id)}"
     }
     val result = execKsud(cmd, true)
     Log.i(TAG, "$cmd result: $result")
@@ -167,14 +194,22 @@ fun toggleModule(id: String, enable: Boolean): Boolean {
 }
 
 fun uninstallModule(id: String): Boolean {
-    val cmd = "module uninstall $id"
+    if (!SAFE_MODULE_ID.matches(id)) {
+        Log.w(TAG, "Refusing uninstall for invalid module id")
+        return false
+    }
+    val cmd = "module uninstall ${shellQuote(id)}"
     val result = execKsud(cmd, true)
     Log.i(TAG, "uninstall module $id result: $result")
     return result
 }
 
 fun restoreModule(id: String): Boolean {
-    val cmd = "module restore $id"
+    if (!SAFE_MODULE_ID.matches(id)) {
+        Log.w(TAG, "Refusing restore for invalid module id")
+        return false
+    }
+    val cmd = "module restore ${shellQuote(id)}"
     val result = execKsud(cmd, true)
     Log.i(TAG, "restore module $id result: $result")
     return result
@@ -456,6 +491,11 @@ fun installBoot(
 }
 
 fun reboot(reason: String = "") {
+    // Allowlist only: reason is interpolated into a root shell command below.
+    if (reason !in setOf("", "soft-reboot", "recovery")) {
+        Log.w(TAG, "Refusing reboot with unsupported reason")
+        return
+    }
     if (reason == "soft-reboot") {
         // ksud (userspace)
         com.rifsxd.ksunext.ui.util.execKsud("soft-reboot", true, true)

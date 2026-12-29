@@ -29,10 +29,12 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.parcelize.Parcelize
 import java.text.Collator
 import java.util.*
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.suspendCoroutine
 
 class SuperUserViewModel : ViewModel() {
@@ -150,16 +152,30 @@ class SuperUserViewModel : ViewModel() {
         val connection = object : ServiceConnection {
             override fun onServiceDisconnected(name: ComponentName?) {
                 onDisconnect()
+                if (cont.isActive) {
+                    cont.resumeWithException(
+                        IllegalStateException("KsuService disconnected before connecting")
+                    )
+                }
             }
 
             override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-                if (cont.isActive) {
-                    cont.resume(binder as IBinder to this)
+                if (!cont.isActive) return
+                if (binder == null) {
+                    cont.resumeWithException(
+                        IllegalStateException("KsuService connected with a null binder")
+                    )
+                } else {
+                    cont.resume(binder to this)
                 }
             }
         }
 
         ksuConnection = connection
+        cont.invokeOnCancellation {
+            runCatching { RootService.unbind(connection) }
+            if (ksuConnection === connection) ksuConnection = null
+        }
 
         val intent = Intent(ksuApp, KsuService::class.java)
 
@@ -173,9 +189,9 @@ class SuperUserViewModel : ViewModel() {
 
     private fun stopKsuService() {
         val intent = Intent(ksuApp, KsuService::class.java)
-        ksuConnection?.let { RootService.unbind(it) }
+        ksuConnection?.let { runCatching { RootService.unbind(it) } }
         ksuConnection = null
-        RootService.stop(intent)
+        runCatching { RootService.stop(intent) }
     }
 
     val fetchMutex = Mutex()
@@ -191,9 +207,13 @@ class SuperUserViewModel : ViewModel() {
 
                 val start = SystemClock.elapsedRealtime()
 
-                val (binder, _) = connectKsuService {
-                    Log.w(TAG, "KsuService disconnected")
-                }
+                // Never hang forever holding fetchMutex: a root service that
+                // does not connect in time fails this fetch instead.
+                val (binder, _) = withTimeoutOrNull(10_000) {
+                    connectKsuService {
+                        Log.w(TAG, "KsuService disconnected")
+                    }
+                } ?: throw IllegalStateException("Timed out connecting to KsuService")
 
                 withContext(Dispatchers.IO) {
                     val pm = ksuApp.packageManager

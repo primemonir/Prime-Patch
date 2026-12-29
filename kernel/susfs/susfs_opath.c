@@ -605,7 +605,7 @@ static int opath_proc_show(struct seq_file *m, void *v)
 
 static int opath_proc_open(struct inode *inode, struct file *file)
 {
-	/* Root-only, with 0777 on the node on purpose: DAC has to pass so that sus_path's LSM
+	/* Root-only, with 0666 on the node on purpose: DAC has to pass so that sus_path's LSM
 	 * layer is the only thing answering a non-root reader (ENOENT), see susfs_main.c and
 	 * susfs_kstat_init().  Created only when that layer is up (susfs_control_node_allowed). */
 	if (!susfs_control_visible())
@@ -712,7 +712,7 @@ int susfs_opath_init(void)
 
 
 	if (susfs_control_node_allowed()) {
-		opath_proc_entry = proc_create("susfs_opath", 0777, NULL, &opath_proc_ops);
+		opath_proc_entry = proc_create("susfs_opath", 0666, NULL, &opath_proc_ops);
 		if (!opath_proc_entry)
 			pr_warn("opath: proc_create(susfs_opath) failed\n");
 	} else {

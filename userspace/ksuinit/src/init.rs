@@ -91,7 +91,10 @@ fn unlimit_kmsg() {
     }
 }
 
-pub fn init() -> Result<()> {
+/// Load the module, then point /init at the real init and return its path so
+/// the caller can exec it directly (never /init itself: if unlinking /init
+/// failed, exec'ing /init would re-exec ksuinit forever).
+pub fn init() -> Result<&'static str> {
     // Setup kernel log first
     setup_kmsg();
 
@@ -113,24 +116,29 @@ pub fn init() -> Result<()> {
     }
 
     // And now we should prepare the real init to transfer control to it
-    unlink("/init")?;
-
-    let real_init = match access("/init.real", Access::EXISTS) {
-        Ok(_) => "init.real",
-        Err(_) => "/system/bin/init",
+    let (link_target, real_init) = match access("/init.real", Access::EXISTS) {
+        Ok(_) => ("init.real", "/init.real"),
+        Err(_) => ("/system/bin/init", "/system/bin/init"),
     };
 
     log::info!("init is {}", real_init);
-    symlink(real_init, "/init")?;
+    // Best effort: /init is replaced for anything that execs it later, but a
+    // failure here must not stop us handing over to the real init directly.
+    if let Err(e) = unlink("/init").and_then(|()| symlink(link_target, "/init")) {
+        log::error!("Cannot replace /init with symlink to {real_init}: {e}");
+    }
 
-    Ok(())
+    Ok(real_init)
 }
 
 fn load_module_from_path(path: &str) -> Result<()> {
     anyhow::ensure!(rustix::process::getpid().is_init(), "Invalid process");
     let buffer = std::fs::read(path).with_context(|| format!("Cannot read file {}", path))?;
-    let params = std::fs::read("/ksu_config").unwrap_or_default();
-    let params = unsafe { CString::from_vec_unchecked(params) };
+    let mut params = std::fs::read("/ksu_config").unwrap_or_default();
+    if let Some(end) = params.iter().position(|b| *b == 0) {
+        params.truncate(end);
+    }
+    let params = CString::new(params).unwrap_or_default();
     log::info!("load kernelsu with params {params:?}");
     ksuinit::load_module(&buffer, &params)
 }

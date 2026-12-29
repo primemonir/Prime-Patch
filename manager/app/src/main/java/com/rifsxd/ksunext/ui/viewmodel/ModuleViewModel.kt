@@ -15,6 +15,7 @@ import com.rifsxd.ksunext.ui.util.getModuleSize
 import com.rifsxd.ksunext.ui.util.listModules
 import com.rifsxd.ksunext.ui.util.zygiskRequired
 import com.rifsxd.ksunext.ui.util.isZygiskImpl
+import com.rifsxd.ksunext.ui.util.isHttpsUrl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -57,10 +58,11 @@ class ModuleViewModel : ViewModel() {
     )
 
     data class ModuleUpdateInfo(
-        val version: String,
-        val versionCode: Int,
-        val zipUrl: String,
-        val changelog: String,
+        val version: String = "",
+        val versionCode: Int = 0,
+        val zipUrl: String = "",
+        val changelog: String = "",
+        val sha256: String = "",
     )
 
     var isRefreshing by mutableStateOf(false)
@@ -190,26 +192,23 @@ class ModuleViewModel : ViewModel() {
         return version.replace(Regex("[^a-zA-Z0-9.\\-_]"), "_")
     }
 
-    fun checkUpdate(m: ModuleInfo): Triple<String, String, String> {
-        val empty = Triple("", "", "")
+    fun checkUpdate(m: ModuleInfo): ModuleUpdateInfo {
+        val empty = ModuleUpdateInfo()
         if (m.updateJson.isEmpty() || m.remove || m.update || !m.enabled) {
             return empty
         }
-        // download updateJson
+        // The update metadata decides what gets flashed as root: HTTPS only.
+        if (!isHttpsUrl(m.updateJson)) {
+            Log.w(TAG, "Refusing non-HTTPS updateJson for ${m.id}")
+            return empty
+        }
         val result = kotlin.runCatching {
-            val url = m.updateJson
-            Log.i(TAG, "checkUpdate url: $url")
-            val response = ksuApp.okhttpClient.newCall(
-                    okhttp3.Request.Builder().url(url).build()
-                ).execute()
-            Log.d(TAG, "checkUpdate code: ${response.code}")
-            if (response.isSuccessful) {
-                response.body?.string() ?: ""
-            } else {
-                ""
+            ksuApp.okhttpClient.newCall(
+                okhttp3.Request.Builder().url(m.updateJson).build()
+            ).execute().use { response ->
+                if (response.isSuccessful) response.body?.string() ?: "" else ""
             }
         }.getOrDefault("")
-        Log.i(TAG, "checkUpdate result: $result")
 
         if (result.isEmpty()) {
             return empty
@@ -219,15 +218,23 @@ class ModuleViewModel : ViewModel() {
             JSONObject(result)
         }.getOrNull() ?: return empty
 
-        var version = updateJson.optString("version", "")
-        version = sanitizeVersionString(version)
+        val version = sanitizeVersionString(updateJson.optString("version", ""))
         val versionCode = updateJson.optInt("versionCode", 0)
         val zipUrl = updateJson.optString("zipUrl", "")
         val changelog = updateJson.optString("changelog", "")
-        if (versionCode <= m.versionCode || zipUrl.isEmpty()) {
+        val sha256 = updateJson.optString("sha256", "").lowercase()
+        if (versionCode <= m.versionCode || zipUrl.isEmpty() || !isHttpsUrl(zipUrl)) {
+            return empty
+        }
+        // A published but malformed hash fails closed instead of being ignored.
+        if (sha256.isNotEmpty() && !sha256.matches(Regex("[0-9a-f]{64}"))) {
+            Log.w(TAG, "Refusing update with malformed sha256 for ${m.id}")
+            return empty
+        }
+        if (changelog.isNotEmpty() && !isHttpsUrl(changelog)) {
             return empty
         }
 
-        return Triple(zipUrl, version, changelog)
+        return ModuleUpdateInfo(version, versionCode, zipUrl, changelog, sha256)
     }
 }

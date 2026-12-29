@@ -42,6 +42,8 @@ import java.util.concurrent.ConcurrentHashMap
 
 const val TAG = "WebViewInterface"
 
+private const val MAX_CACHED_PACKAGE_ICONS = 256
+
 @Suppress("unused")
 class WebViewInterface(
     val context: Context,
@@ -329,7 +331,16 @@ class WebViewInterface(
         return jsonArray.toString()
     }
 
-    private val packageIconCache = HashMap<String, String>()
+    // JS bridge calls arrive on multiple threads: synchronized access-order
+    // LRU with a hard entry cap so icons cannot grow memory without bound.
+    private val packageIconCache: MutableMap<String, String> =
+        java.util.Collections.synchronizedMap(
+            object : LinkedHashMap<String, String>(64, 0.75f, true) {
+                override fun removeEldestEntry(
+                    eldest: MutableMap.MutableEntry<String, String>?
+                ): Boolean = size > MAX_CACHED_PACKAGE_ICONS
+            }
+        )
 
     @JavascriptInterface
     fun cacheAllPackageIcons(size: Int) {
@@ -468,6 +479,7 @@ class WebViewInterface(
 
     fun destroy() {
         fileOutputStream.closeAll()
+        packageIconCache.clear()
     }
 }
 
@@ -556,12 +568,14 @@ class FileOutputStreamInterface {
 }
 
 fun drawableToBitmap(drawable: Drawable, size: Int): Bitmap {
-    if (drawable is BitmapDrawable && drawable.bitmap.width == size && drawable.bitmap.height == size) {
+    // Size comes from module JS: clamp so a huge value cannot OOM the app.
+    val safeSize = size.coerceIn(16, 512)
+    if (drawable is BitmapDrawable && drawable.bitmap.width == safeSize && drawable.bitmap.height == safeSize) {
         return drawable.bitmap
     }
-    val bitmap = createBitmap(size, size)
+    val bitmap = createBitmap(safeSize, safeSize)
     val canvas = Canvas(bitmap)
-    drawable.setBounds(0, 0, size, size)
+    drawable.setBounds(0, 0, safeSize, safeSize)
     drawable.draw(canvas)
     return bitmap
 }

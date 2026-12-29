@@ -1,18 +1,35 @@
 use crate::utils::ensure_dir_exists;
 use crate::{defs, ksu_uapi, ksucalls, sepolicy};
 use anyhow::{Context, Result, bail};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Package names and template ids become a single file name under a profile
+/// directory. Anything that could escape it (separators, `..`, absolute
+/// paths) or is not a plausible package/template name is rejected.
+fn profile_file(dir: &str, name: &str) -> Result<PathBuf> {
+    let valid = !name.is_empty()
+        && name.len() <= 255
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && name.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric());
+    if !valid {
+        bail!("invalid profile name: '{name}'");
+    }
+    Ok(Path::new(dir).join(name))
+}
 
 pub fn set_sepolicy(pkg: String, policy: String) -> Result<()> {
     ensure_dir_exists(defs::PROFILE_SELINUX_DIR)?;
-    let policy_file = Path::new(defs::PROFILE_SELINUX_DIR).join(pkg);
+    let policy_file = profile_file(defs::PROFILE_SELINUX_DIR, &pkg)?;
     std::fs::write(&policy_file, policy)?;
     sepolicy::apply_file(&policy_file)?;
     Ok(())
 }
 
 pub fn get_sepolicy(pkg: String) -> Result<()> {
-    let policy_file = Path::new(defs::PROFILE_SELINUX_DIR).join(pkg);
+    let policy_file = profile_file(defs::PROFILE_SELINUX_DIR, &pkg)?;
     let policy = std::fs::read_to_string(policy_file)?;
     println!("{policy}");
     Ok(())
@@ -21,20 +38,20 @@ pub fn get_sepolicy(pkg: String) -> Result<()> {
 // ksud doesn't guarteen the correctness of template, it just save
 pub fn set_template(id: String, template: String) -> Result<()> {
     ensure_dir_exists(defs::PROFILE_TEMPLATE_DIR)?;
-    let template_file = Path::new(defs::PROFILE_TEMPLATE_DIR).join(id);
+    let template_file = profile_file(defs::PROFILE_TEMPLATE_DIR, &id)?;
     std::fs::write(template_file, template)?;
     Ok(())
 }
 
 pub fn get_template(id: String) -> Result<()> {
-    let template_file = Path::new(defs::PROFILE_TEMPLATE_DIR).join(id);
+    let template_file = profile_file(defs::PROFILE_TEMPLATE_DIR, &id)?;
     let template = std::fs::read_to_string(template_file)?;
     println!("{template}");
     Ok(())
 }
 
 pub fn delete_template(id: String) -> Result<()> {
-    let template_file = Path::new(defs::PROFILE_TEMPLATE_DIR).join(id);
+    let template_file = profile_file(defs::PROFILE_TEMPLATE_DIR, &id)?;
     std::fs::remove_file(template_file)?;
     Ok(())
 }

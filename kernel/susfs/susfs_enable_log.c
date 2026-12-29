@@ -37,7 +37,7 @@ static int log_proc_show(struct seq_file *m, void *v)
 
 static int log_proc_open(struct inode *inode, struct file *file)
 {
-	/* 0777 on purpose: the ENOENT contract for non-root callers comes from sus_path's hidden set, and a
+	/* 0666 on purpose: the ENOENT contract for non-root callers comes from sus_path's hidden set, and a
 	 * restrictive mode would answer EACCES - which leaks that the node exists.  That makes sus_path's hook the
 	 * only thing between an app and this interface, so the handler refuses non-root callers itself as well. */
 	if (!susfs_control_visible())
@@ -88,9 +88,9 @@ static struct proc_dir_entry *log_proc_entry;
 int susfs_enable_log_init(void)
 {
 	/* Nothing to register here (logging is toggled over the supercall or by this node), so the node is the
-	 * only thing to gate.  See susfs_control_node_allowed(): 0777 so DAC passes, LSM answers ENOENT. */
+	 * only thing to gate.  See susfs_control_node_allowed(): 0666 so DAC passes, LSM answers ENOENT. */
 	if (susfs_control_node_allowed()) {
-		log_proc_entry = proc_create("susfs_enable_log", 0777, NULL,
+		log_proc_entry = proc_create("susfs_enable_log", 0666, NULL,
 					     &log_proc_ops);
 		if (!log_proc_entry)
 			pr_warn("proc_create(susfs_enable_log) failed\n");

@@ -297,11 +297,13 @@ private fun KernelFeaturesCard(
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)),
                 colors = ListItemDefaults.colors(containerColor = Color.Transparent)
             ) { checked ->
-                val prefsLocal = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
-                if (Natives.setSuEnabled(checked)) {
-                    execKsud("feature save", true)
-                    prefsLocal.edit { putInt("su_compat_mode", if (checked) 0 else 2) }
-                    isSuEnabled = checked
+                scope.launch(Dispatchers.IO) {
+                    val prefsLocal = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+                    if (Natives.setSuEnabled(checked)) {
+                        execKsud("feature save", true)
+                        prefsLocal.edit { putInt("su_compat_mode", if (checked) 0 else 2) }
+                        isSuEnabled = checked
+                    }
                 }
             }
 
@@ -323,11 +325,13 @@ private fun KernelFeaturesCard(
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)),
                 colors = ListItemDefaults.colors(containerColor = Color.Transparent)
             ) { checked ->
-                val prefsLocal = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
-                if (Natives.setKernelUmountEnabled(checked)) {
-                    execKsud("feature save", true)
-                    prefsLocal.edit { putInt("kernel_umount_mode", if (checked) 0 else 2) }
-                    isKernelUmountEnabled = checked
+                scope.launch(Dispatchers.IO) {
+                    val prefsLocal = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+                    if (Natives.setKernelUmountEnabled(checked)) {
+                        execKsud("feature save", true)
+                        prefsLocal.edit { putInt("kernel_umount_mode", if (checked) 0 else 2) }
+                        isKernelUmountEnabled = checked
+                    }
                 }
             }
 
@@ -346,9 +350,11 @@ private fun KernelFeaturesCard(
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)),
                 colors = ListItemDefaults.colors(containerColor = Color.Transparent)
             ) { checked ->
-                if (execKsud("feature set sulog ${if (checked) 1 else 0}", true)) {
-                    execKsud("feature save", true)
-                    onSulogEnabledChange(checked)
+                scope.launch(Dispatchers.IO) {
+                    if (execKsud("feature set sulog ${if (checked) 1 else 0}", true)) {
+                        execKsud("feature save", true)
+                        onSulogEnabledChange(checked)
+                    }
                 }
             }
 
@@ -370,12 +376,14 @@ private fun KernelFeaturesCard(
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)),
                 colors = ListItemDefaults.colors(containerColor = Color.Transparent)
             ) { checked ->
-                val prefsLocal = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
-                if (Natives.setAdbRootEnabled(checked)) {
-                    execKsud("feature save", true)
-                    prefsLocal.edit { putInt("adb_root_mode", if (checked) 0 else 2) }
-                    com.topjohnwu.superuser.ShellUtils.fastCmd("setprop ctl.restart adbd")
-                    isAdbRootEnabled = checked
+                scope.launch(Dispatchers.IO) {
+                    val prefsLocal = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+                    if (Natives.setAdbRootEnabled(checked)) {
+                        execKsud("feature save", true)
+                        prefsLocal.edit { putInt("adb_root_mode", if (checked) 0 else 2) }
+                        com.topjohnwu.superuser.ShellUtils.fastCmd("setprop ctl.restart adbd")
+                        isAdbRootEnabled = checked
+                    }
                 }
             }
 
@@ -394,9 +402,11 @@ private fun KernelFeaturesCard(
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)),
                 colors = ListItemDefaults.colors(containerColor = Color.Transparent)
             ) { checked ->
-                if (execKsud("feature set shell_su_adb_only ${if (checked) 1 else 0}", true)) {
-                    execKsud("feature save", true)
-                    onShellSuAdbOnlyEnabledChange(checked)
+                scope.launch(Dispatchers.IO) {
+                    if (execKsud("feature set shell_su_adb_only ${if (checked) 1 else 0}", true)) {
+                        execKsud("feature save", true)
+                        onShellSuAdbOnlyEnabledChange(checked)
+                    }
                 }
             }
 
@@ -465,11 +475,13 @@ private fun KernelFeaturesCard(
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)),
                 colors = ListItemDefaults.colors(containerColor = Color.Transparent)
             ) { checked ->
-                val prefsLocal = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
-                if (Natives.setAvcSpoofEnabled(checked)) {
-                    execKsud("feature save", true)
-                    prefsLocal.edit { putInt("avc_spoof_mode", if (checked) 0 else 2) }
-                    isAvcSpoofEnabled = checked
+                scope.launch(Dispatchers.IO) {
+                    val prefsLocal = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+                    if (Natives.setAvcSpoofEnabled(checked)) {
+                        execKsud("feature save", true)
+                        prefsLocal.edit { putInt("avc_spoof_mode", if (checked) 0 else 2) }
+                        isAvcSpoofEnabled = checked
+                    }
                 }
             }
         }

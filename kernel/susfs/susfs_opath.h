@@ -29,7 +29,7 @@ void susfs_opath_exit(void);
 /* The layer's control node: reading it is the only live view of the counters, and
  * "armed" without a hit count cannot tell a wrapper that never runs from one that runs and
  * matches nothing.  Registered in susfs_main.c's self-hide list like every other node of
- * this module (0777 plus sus_path's LSM layer answering ENOENT, see susfs_main.c). */
+ * this module (0666 plus sus_path's LSM layer answering ENOENT, see susfs_main.c). */
 #define SUSFS_OPATH_NODE "/proc/susfs_opath"
 
 #endif /* __SUSFS_OPATH_H */

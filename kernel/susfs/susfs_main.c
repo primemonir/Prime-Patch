@@ -27,15 +27,16 @@
  * version lives there as well (SUSFS_LKM_VERSION) because the load-time guard can refuse the
  * module before this file's banner runs. */
 
-/* The /proc/susfs_* control nodes are created by default and are 0777 on purpose.
+/* The /proc/susfs_* control nodes are created by default and are 0666 on purpose.
  * Measured on device, 0600 plus sus_path hiding does not work: `ls -l /proc/susfs_kstat`
  * -> ENOENT (the inode_getattr hook fired) but `cat` -> Permission denied (it did not), with
  * sus_path's perm counter stuck at 0 - inode_permission() runs the DAC check BEFORE
  * security_inode_permission(), so a 0600 root-owned node fails DAC first, the LSM hook is
  * never reached, and EACCES advertises that the node exists.  General to sus_path's path
  * layer: it can only turn an ENOENT-shaped answer out of files DAC would have ALLOWED.
- * Hence 0777: DAC passes, the LSM layer is the only thing that answers (ENOENT for every
- * non-root caller).
+ * Hence 0666 (rw only, never the exec bit): DAC passes for the read/write opens these nodes
+ * exist for, the LSM layer answers ENOENT for every non-privileged caller, and each handler's
+ * own uid gate is the second barrier if the LSM answer is ever bypassed.
  * The nodes exist only when the layer that hides them is installed
  * (susfs_control_node_allowed()), so an unprotected world-writable node cannot happen, and
  * root-only access is enforced by the handlers' uid checks, not by the mode.  expose_proc=0
@@ -212,7 +213,7 @@ static void susfs_relabel_control_nodes(void)
  * slot above all - becomes a function pointer into freed memory that the next syscall goes
  * through.  Hence the exits of the already-armed layers run before failing.
  * Teardown runs in the exact reverse of arming, in one place, and the order matters:
- * sus_path's LSM layer is what answers ENOENT for this module's own 0777 control nodes (see
+ * sus_path's LSM layer is what answers ENOENT for this module's own 0666 control nodes (see
  * the expose_proc note), so unhooking it before the nodes are removed would expose them to
  * every process during the unload - here the nodes go first and the LSM layer last.
  * `fatal` marks the two layers whose absence makes the module useless or silent: sus_path
@@ -236,8 +237,8 @@ static struct {
      * When it was not, the gates answer the pre-#34 way and every other layer still works - so a
      * failure here is a degradation, not a reason to refuse the module.  Skipping this init entirely
      * (fail_layer=1) is safe for the same reason: the flag it sets defaults to the pre-#34 answer. */
-    { "ksu_umount_gate", susfs_ksu_umount_gate_init,	NULL,			false, false },
-    { "ksu_allow_gate",	susfs_ksu_allow_gate_init,	NULL,			false, false },
+    { "ksu_umount_gate", susfs_ksu_umount_gate_init,	susfs_ksu_umount_gate_exit,			false, false },
+    { "ksu_allow_gate",	susfs_ksu_allow_gate_init,	susfs_ksu_allow_gate_exit,			false, false },
     { "lsm_hook",	layer_lsm_hook_init,		ksu_lsm_hook_exit,	false, false },
     { "sus_path",	sus_path_init,			sus_path_exit,		true,  false },
     /* After sus_path, because this layer asks sus_path's rule table for every open it

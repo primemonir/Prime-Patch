@@ -33,7 +33,7 @@
  * live) - the one asymmetry to know; (3) /proc/kallsyms lines whose module_name matches, also for every reader.
  * Two frontends over one list: /proc/susfs_hide_modules (`add <name> | del <name> | clear | <name> [<name> ...]`, root
  * only, ENOENT for everyone else) and .../parameters/hide_modules (same commands, settable at insmod).  Both follow the
- * house pattern of the control nodes: 0777 so DAC passes and sus_path's hidden set is the only answer (ENOENT,
+ * house pattern of the control nodes: 0666 so DAC passes and sus_path's hidden set is the only answer (ENOENT,
  * indistinguishable from "no such file"), plus a uid check in open() AND write() so a passed-on fd is not a way in.  The
  * default list holds just this module, because a built-in SUSFS has no module entry; `clear` is the debugging mode.
  * Not a new CMD_SUSFS_* command: that id space is shared with KernelSU's own copy of SUSFS and a new id there is a
@@ -456,7 +456,7 @@ static int hide_modules_proc_show(struct seq_file *m, void *v)
 
 static int hide_modules_proc_open(struct inode *inode, struct file *file)
 {
-	/* 0777 node + this check, exactly like the other control nodes: a restrictive mode would answer EACCES (which
+	/* 0666 node + this check, exactly like the other control nodes: a restrictive mode would answer EACCES (which
 	 * advertises that the node exists) before sus_path could answer ENOENT. */
 	if (!susfs_control_visible())
 		return -ENOENT;
@@ -826,7 +826,7 @@ int susfs_hide_syms_init(void)
 	/* The runtime control node: created only when the LSM layer that hides it is installed, so an unprotected
 	 * world-writable node cannot exist (same shape as the other control nodes - see susfs_control_node_allowed()). */
 	if (susfs_control_node_allowed()) {
-		hide_modules_entry = proc_create("susfs_hide_modules", 0777, NULL,
+		hide_modules_entry = proc_create("susfs_hide_modules", 0666, NULL,
 						 &hide_modules_proc_ops);
 		if (!hide_modules_entry)
 			pr_warn("susfs_hide_syms: proc_create(susfs_hide_modules) failed - runtime control unavailable, use the hide_modules parameter\n");

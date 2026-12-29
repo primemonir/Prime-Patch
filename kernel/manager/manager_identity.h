@@ -46,7 +46,10 @@ static inline bool ksu_is_manager_appid_valid()
 
 static inline bool is_manager()
 {
-    return unlikely(ksu_manager_appid == current_uid().val % KSU_PER_USER_RANGE);
+    /* Exact uid, not appid: the crowned manager is the user-0 install from
+     * packages.list, so a work-profile/clone copy of the same package
+     * (same appid, different userId) must not inherit manager rights. */
+    return unlikely(ksu_manager_appid == current_uid().val);
 }
 
 static inline bool is_uid_manager(uid_t uid)

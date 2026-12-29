@@ -113,9 +113,12 @@ fun ModuleScreen(navigator: DestinationsNavigator) {
         }
     }
 
-    val hasMagisk = hasMagisk()
+    var hasMagiskState by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        hasMagiskState = withContext(Dispatchers.IO) { hasMagisk() }
+    }
 
-    val hideInstallButton = hasMagisk
+    val hideInstallButton = hasMagiskState
 
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior(rememberTopAppBarState())
 
@@ -446,7 +449,7 @@ fun ModuleScreen(navigator: DestinationsNavigator) {
     ) { innerPadding ->
 
         when {
-            hasMagisk -> {
+            hasMagiskState -> {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -560,13 +563,17 @@ private fun ModuleList(
         changelogUrl: String,
         downloadUrl: String,
         fileName: String,
+        expectedSha256: String = "",
     ) {
         val changelogResult = loadingDialog.withLoading {
             withContext(Dispatchers.IO) {
                 runCatching {
+                    require(isHttpsUrl(changelogUrl)) { "Refusing non-HTTPS changelog" }
                     ksuApp.okhttpClient.newCall(
                         okhttp3.Request.Builder().url(changelogUrl).build()
-                    ).execute().body!!.string()
+                    ).execute().use { response ->
+                        if (response.isSuccessful) response.body?.string() ?: "" else ""
+                    }
                 }
             }
         }
@@ -615,7 +622,8 @@ private fun ModuleList(
                     launch(Dispatchers.Main) {
                         Toast.makeText(context, downloading, Toast.LENGTH_SHORT).show()
                     }
-                }
+                },
+                expectedSha256 = expectedSha256.ifEmpty { null }
             )
         }
     }
@@ -729,7 +737,7 @@ private fun ModuleList(
                     }
                     items(viewModel.moduleList) { module ->
                         val scope = rememberCoroutineScope()
-                        val updatedModule by produceState(key1 = module.id, initialValue = Triple("", "", "")) {
+                        val updatedModule by produceState(key1 = module.id, initialValue = ModuleViewModel.ModuleUpdateInfo()) {
                             value = withContext(Dispatchers.IO) {
                                 viewModel.checkUpdate(module)
                             }
@@ -738,7 +746,7 @@ private fun ModuleList(
                         ModuleItem(
                             navigator = navigator,
                             module = module,
-                            updateUrl = updatedModule.first,
+                            updateUrl = updatedModule.zipUrl,
                             onUninstall = {
                                 scope.launch { onModuleUninstall(module) }
                             },
@@ -772,9 +780,10 @@ private fun ModuleList(
                                 scope.launch {
                                     onModuleUpdate(
                                         module,
-                                        updatedModule.third,
-                                        updatedModule.first,
-                                        "${module.name}-${updatedModule.second}.zip"
+                                        updatedModule.changelog,
+                                        updatedModule.zipUrl,
+                                        "${module.name}-${updatedModule.version}.zip",
+                                        updatedModule.sha256
                                     )
                                     viewModel.markNeedRefresh()
                                 }

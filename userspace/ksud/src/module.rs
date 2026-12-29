@@ -18,8 +18,7 @@ use log::{debug, error, info, warn};
 use regex_lite::Regex;
 
 use std::{
-    collections::{BTreeMap, HashMap},
-    env::var as env_var,
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{File, Permissions, canonicalize, remove_dir_all, set_permissions},
     io::Cursor,
     path::{Path, PathBuf},
@@ -75,9 +74,10 @@ pub fn get_common_script_envs(module_id: Option<&str>) -> Vec<(&'static str, Str
         ("KSU_RUNTIME_MODE", ksucalls::runtime_mode().to_string()),
         (
             "PATH",
+            // Fixed PATH for root module scripts: an inherited PATH may start
+            // with a writable directory holding planted binaries.
             format!(
-                "{}:{}",
-                env_var("PATH").unwrap_or_default(),
+                "/system/bin:/system/xbin:{}",
                 defs::BINARY_DIR.trim_end_matches('/')
             ),
         ),
@@ -688,6 +688,182 @@ pub fn handle_updated_modules() -> Result<()> {
     Ok(())
 }
 
+// Quotas for module zips: generous for real modules, fatal for zip bombs.
+const MAX_ZIP_ENTRIES: usize = 10_000;
+const MAX_ZIP_TOTAL_SIZE: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_ZIP_ENTRY_SIZE: u64 = 1024 * 1024 * 1024;
+/// Keep at least this much free on /data after extraction.
+const ZIP_FREE_SPACE_RESERVE: u64 = 64 * 1024 * 1024;
+
+/// Validate a module zip before anything reads or extracts it, and return its
+/// total uncompressed size. Rejects duplicate entries (the Rust side and the
+/// shell installer's `unzip` could otherwise pick different `module.prop`
+/// copies and disagree on MODID), paths escaping the module dir, special
+/// files, and anything over quota / free space. Symlinks are checked at
+/// extraction time, where their targets are known.
+fn validate_module_zip(zip_path: &Path) -> Result<u64> {
+    let file = File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file)?;
+    ensure!(
+        archive.len() <= MAX_ZIP_ENTRIES,
+        "module zip has too many entries ({} > {MAX_ZIP_ENTRIES})",
+        archive.len()
+    );
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut total: u64 = 0;
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index)?;
+        let enclosed = entry
+            .enclosed_name()
+            .ok_or_else(|| anyhow!("module zip entry escapes module dir: {}", entry.name()))?;
+        ensure!(
+            seen.insert(enclosed.to_path_buf()),
+            "module zip has duplicate entry: {}",
+            entry.name()
+        );
+        if let Some(mode) = entry.unix_mode() {
+            let file_type = mode & 0o170_000;
+            ensure!(
+                matches!(file_type, 0 | 0o100_000 | 0o040_000 | 0o120_000),
+                "module zip entry is not a regular file/dir/symlink: {}",
+                entry.name()
+            );
+        }
+        ensure!(
+            entry.size() <= MAX_ZIP_ENTRY_SIZE,
+            "module zip entry too large: {}",
+            entry.name()
+        );
+        total = total
+            .checked_add(entry.size())
+            .ok_or_else(|| anyhow!("module zip size overflow"))?;
+        ensure!(
+            total <= MAX_ZIP_TOTAL_SIZE,
+            "module zip uncompressed size exceeds quota"
+        );
+    }
+    if let Ok(st) = rustix::fs::statvfs(defs::ADB_DIR) {
+        let available = st.f_bavail.saturating_mul(st.f_frsize);
+        ensure!(
+            total.saturating_add(ZIP_FREE_SPACE_RESERVE) <= available,
+            "not enough free space on /data to install module ({total} bytes needed)"
+        );
+    }
+    Ok(total)
+}
+
+/// Lexically resolve `target` (a symlink inside `dest` at `link_rel`) and
+/// require the result to stay inside `dest`.
+fn symlink_target_stays_inside(link_rel: &Path, target: &Path) -> bool {
+    if target.is_absolute() {
+        return false;
+    }
+    let mut depth: i64 = link_rel
+        .parent()
+        .map_or(0, |parent| parent.components().count() as i64);
+    for component in target.components() {
+        match component {
+            std::path::Component::ParentDir => depth -= 1,
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::CurDir => {}
+            _ => return false,
+        }
+        if depth < 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extract a validated module zip entry by entry instead of
+/// `ZipArchive::extract`, so symlink targets are checked, no entry is
+/// written through a symlinked ancestor, setuid/setgid bits are dropped, and
+/// the amount actually written is capped even if entry headers lie.
+fn extract_module_zip(zip_path: &Path, dest: &Path) -> Result<()> {
+    use std::io::Read as _;
+    let file = File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file)?;
+    let mut written_total: u64 = 0;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        let rel = entry
+            .enclosed_name()
+            .ok_or_else(|| anyhow!("module zip entry escapes module dir: {}", entry.name()))?
+            .to_path_buf();
+        // No writing through a symlinked ancestor directory.
+        let mut ancestor = dest.to_path_buf();
+        if let Some(parent) = rel.parent() {
+            for component in parent.components() {
+                ancestor.push(component);
+                if let Ok(meta) = std::fs::symlink_metadata(&ancestor) {
+                    ensure!(
+                        !meta.file_type().is_symlink(),
+                        "module zip entry writes through a symlink: {}",
+                        rel.display()
+                    );
+                }
+            }
+        }
+        let out = dest.join(&rel);
+        let mode = entry.unix_mode().unwrap_or(0o644);
+        let file_type = mode & 0o170_000;
+        if entry.is_dir() || file_type == 0o040_000 {
+            ensure_dir_exists(&out)?;
+            set_permissions(&out, Permissions::from_mode((mode & 0o777) | 0o700))?;
+        } else if file_type == 0o120_000 {
+            let mut target = String::new();
+            entry
+                .by_ref()
+                .take(4096)
+                .read_to_string(&mut target)
+                .with_context(|| format!("read symlink target of {}", rel.display()))?;
+            ensure!(
+                symlink_target_stays_inside(&rel, Path::new(&target)),
+                "module zip symlink points outside module dir: {} -> {target}",
+                rel.display()
+            );
+            if let Some(parent) = out.parent() {
+                ensure_dir_exists(parent)?;
+            }
+            std::os::unix::fs::symlink(&target, &out)
+                .with_context(|| format!("create symlink {}", out.display()))?;
+        } else {
+            ensure!(
+                matches!(file_type, 0 | 0o100_000),
+                "module zip entry is not a regular file: {}",
+                rel.display()
+            );
+            if let Some(parent) = out.parent() {
+                ensure_dir_exists(parent)?;
+            }
+            let mut outfile = File::create(&out)
+                .with_context(|| format!("create {}", out.display()))?;
+            let written = std::io::copy(
+                &mut entry.by_ref().take(MAX_ZIP_ENTRY_SIZE + 1),
+                &mut outfile,
+            )?;
+            ensure!(
+                written <= MAX_ZIP_ENTRY_SIZE,
+                "module zip entry too large: {}",
+                rel.display()
+            );
+            written_total = written_total
+                .checked_add(written)
+                .ok_or_else(|| anyhow!("module zip size overflow"))?;
+            ensure!(
+                written_total <= MAX_ZIP_TOTAL_SIZE,
+                "module zip uncompressed size exceeds quota"
+            );
+            let perm = mode & 0o777;
+            set_permissions(
+                &out,
+                Permissions::from_mode(if perm == 0 { 0o644 } else { perm }),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn install_module_to_system(zip: &str) -> Result<String> {
     ensure_boot_completed()?;
 
@@ -702,6 +878,9 @@ fn install_module_to_system(zip: &str) -> Result<String> {
     let entry_path = PathBuf::from_str("module.prop")?;
     let zip_path = PathBuf::from_str(zip)?;
     let zip_path = zip_path.canonicalize()?;
+    // Duplicate entries / traversal / quota first: nothing may read
+    // module.prop (or scan, or extract) from an unvalidated zip.
+    let zip_uncompressed_size = validate_module_zip(&zip_path)?;
     zip_extract_file_to_memory(&zip_path, &entry_path, &mut buffer)?;
 
     if is_risk_detection_enabled() && let Some(risk_match) = contains_risk_in_module(&zip_path) {
@@ -748,6 +927,10 @@ fn install_module_to_system(zip: &str) -> Result<String> {
     // Validate module_id format
     validate_module_id(module_id)
         .with_context(|| format!("Invalid module ID in module.prop: '{module_id}'"))?;
+    ensure!(
+        !module_id.starts_with("internal."),
+        "module id '{module_id}' uses the reserved internal.* namespace"
+    );
 
     // Check if this module is a metamodule
     let is_metamodule = metamodule::is_metamodule(&module_prop);
@@ -802,7 +985,6 @@ fn install_module_to_system(zip: &str) -> Result<String> {
         }
     }
 
-    let zip_uncompressed_size = get_zip_uncompressed_size(zip)?;
     info!(
         "zip uncompressed size: {}",
         humansize::format_size(zip_uncompressed_size, humansize::DECIMAL)
@@ -823,9 +1005,7 @@ fn install_module_to_system(zip: &str) -> Result<String> {
 
     // Extract zip to target directory
     println!("- Extracting module files");
-    let file = File::open(zip)?;
-    let mut archive = zip::ZipArchive::new(file)?;
-    archive.extract(&updated_dir)?;
+    extract_module_zip(&zip_path, &updated_dir)?;
     // Only installer.sh may request a hot install, not a file shipped in the zip
     std::fs::remove_file(updated_dir.join(defs::HOT_INSTALL_MARKER)).ok();
 

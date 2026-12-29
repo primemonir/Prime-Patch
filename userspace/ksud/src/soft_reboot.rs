@@ -190,7 +190,7 @@ pub fn soft_reboot() -> Result<()> {
     }
 
     info!("stop");
-    let status = Command::new("stop").status().context("stop failed")?;
+    let status = Command::new("/system/bin/stop").status().context("stop failed")?;
     if !status.success() {
         warn!("stop exited with status: {status}");
     }
@@ -205,7 +205,7 @@ pub fn soft_reboot() -> Result<()> {
     info!("post-fs-data");
     on_post_fs_data()?;
     info!("start");
-    let status = Command::new("start").status().context("start failed")?;
+    let status = Command::new("/system/bin/start").status().context("start failed")?;
     if !status.success() {
         warn!("start exited with status: {status}");
     }

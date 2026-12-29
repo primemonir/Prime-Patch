@@ -2055,7 +2055,7 @@ static int sus_mount_keep_proc_show(struct seq_file *m, void *v)
 
 static int sus_mount_keep_proc_open(struct inode *inode, struct file *file)
 {
-	/* 0777 node + this check, like every other control node: a restrictive mode would
+	/* 0666 node + this check, like every other control node: a restrictive mode would
 	 * answer EACCES (advertising that the node exists) before sus_path could answer
 	 * ENOENT. */
 	if (!susfs_control_visible())
@@ -2457,7 +2457,7 @@ int susfs_sus_mount_init(void)
     (void)sus_mount_mark_ksu_mounts();
 
     if (susfs_control_node_allowed()) {
-        sus_mount_keep_entry = proc_create("susfs_hide_mounts", 0777, NULL,
+        sus_mount_keep_entry = proc_create("susfs_hide_mounts", 0666, NULL,
                            &sus_mount_keep_proc_ops);
         if (!sus_mount_keep_entry)
             pr_warn("sus_mount: proc_create(susfs_hide_mounts) failed - runtime prefix control unavailable, use the hide_mounts parameter\n");

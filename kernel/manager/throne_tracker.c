@@ -5,6 +5,7 @@
 #include <linux/err.h>
 #include <linux/fs.h>
 #include <linux/list.h>
+#include <linux/minmax.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/types.h>
@@ -152,8 +153,9 @@ static FILLDIR_RETURN_TYPE my_actor(struct dir_context *ctx, const char *name, i
 	// now put this on candidate_path
 	if (d_type == DT_REG && namelen == 8 && !memcmp(name, "base.apk", 8)) {
 		if (maybe_manager_apk_dir(my_ctx->parent_dir)) {
+			/* Not cached here: the cache may only hold a path whose
+			 * signature verified (search_manager sets it). */
 			snprintf(candidate_path, DATA_PATH_LEN, "%s/%.*s", my_ctx->parent_dir, namelen, name);
-			strcpy(cached_manager_apk_path, candidate_path);
 		}
 		// As soon as we met the base.apk, we can stop
 		return FILLDIR_ACTOR_STOP;
@@ -230,6 +232,7 @@ static void search_manager(const char *path, int depth, struct list_head *uid_da
 
 			// Verified manager found, halt outer loop
 			stop = 1;
+			strscpy(cached_manager_apk_path, candidate_path, sizeof(cached_manager_apk_path));
 			crown_manager(candidate_path, uid_data);
 
 		skip_iterate:
@@ -270,36 +273,52 @@ void track_throne(bool prune_only)
 	struct list_head uid_list;
 	INIT_LIST_HEAD(&uid_list);
 
+	/* A partial parse must never drive prune/crown/invalidate decisions:
+	 * any malformed line, short read or trailing partial line aborts the
+	 * whole pass with the previous state kept. */
+	bool parse_ok = true;
 	char chr = 0;
 	loff_t pos = 0;
 	loff_t line_start = 0;
 	char buf[KSU_MAX_PACKAGE_NAME];
 	for (;;) {
 		ssize_t count = kernel_read(fp, &chr, sizeof(chr), &pos);
-		if (count != sizeof(chr))
+		if (count == 0) {
+			if (pos != line_start)
+				parse_ok = false; /* trailing line without newline */
 			break;
+		}
+		if (count != sizeof(chr)) {
+			parse_ok = false;
+			break;
+		}
 		if (chr != '\n')
 			continue;
-
+		/* Lines may legitimately exceed buf (only package+uid at the
+		 * head are parsed), but the uid token must be whole: either a
+		 * third field follows it in buf or the whole line fit. */
+		loff_t line_len = pos - line_start;
 		count = kernel_read(fp, buf, sizeof(buf) - 1, &line_start);
-		if (count <= 0) {
+		if (count <= 0 || count < min_t(loff_t, line_len, (loff_t)sizeof(buf) - 1)) {
+			parse_ok = false;
 			break;
 		}
 		buf[count] = '\0';
 
 		struct uid_data *data = kzalloc(sizeof(struct uid_data), GFP_KERNEL);
 		if (!data) {
-			filp_close(fp, 0);
-			goto out;
+			parse_ok = false;
+			break;
 		}
 
 		char *tmp = buf;
 		const char *delim = " ";
 		char *package = strsep(&tmp, delim);
 		char *uid = strsep(&tmp, delim);
-		if (!uid || !package) {
+		if (!uid || !package || (!tmp && line_len > count)) {
 			kfree(data);
-			pr_err("update_uid: package or uid is NULL!\n");
+			pr_err("update_uid: package or uid is NULL/truncated!\n");
+			parse_ok = false;
 			break;
 		}
 
@@ -307,6 +326,7 @@ void track_throne(bool prune_only)
 		if (kstrtou32(uid, 10, &res)) {
 			kfree(data);
 			pr_err("update_uid: uid parse err\n");
+			parse_ok = false;
 			break;
 		}
 		data->uid = res;
@@ -320,6 +340,11 @@ void track_throne(bool prune_only)
 	// now update uid list
 	struct uid_data *np;
 	struct uid_data *n;
+
+	if (!parse_ok) {
+		pr_err("track_throne: packages.list parse incomplete, keeping previous manager/allowlist state\n");
+		goto out;
+	}
 
 	if (prune_only)
 		goto prune;
@@ -361,25 +386,32 @@ void track_throne(bool prune_only)
 			cached_manager_apk_path[0] = 0;
 			ksu_invalidate_manager_uid();
 			need_rescan = true;
+		} else if (!cached_manager_apk_path[0] ||
+			   !is_manager_apk(cached_manager_apk_path)) {
+			/* uid unchanged is not proof the APK is: it may have been
+			 * replaced under the same uid. Re-verify every pass; on
+			 * failure drop the crown and rescan from scratch. */
+			pr_info("manager apk re-verify failed, invalidate and rescan!\n");
+			cached_manager_apk_path[0] = 0;
+			ksu_invalidate_manager_uid();
+			need_rescan = true;
 		} else {
-			// uid unchanged, skip
-			pr_info("manager uid unchanged, skip search!\n");
+			pr_info("manager uid unchanged and apk re-verified, skip search!\n");
 		}
 	}
 
 	if (need_rescan) {
-		// If the apk path still exists, the verification result won't be changed
-		if (cached_manager_apk_path[0]) {
-			struct path p;
-			int ret = kern_path(cached_manager_apk_path, 0, &p);
-			if (ret == 0) {
-				// skip search
-				pr_info("manager apk path unchanged, skip search!\n");
-				path_put(&p);
+		/* Cached path (verified when cached): re-verify and crown from it.
+		 * Never skip straight to prune uncrowned, and never trust the
+		 * cache without a fresh signature check. */
+		if (cached_manager_apk_path[0] && is_manager_apk(cached_manager_apk_path)) {
+			crown_manager(cached_manager_apk_path, &uid_list);
+			if (ksu_is_manager_appid_valid())
 				goto prune;
-			} else if (ret != -ENOENT) {
-				pr_err("stat cached manager path failed: %d (path=%s)\n", ret, cached_manager_apk_path);
-			}
+			pr_info("cached manager apk verified but crown failed, searching\n");
+		} else if (cached_manager_apk_path[0]) {
+			pr_info("cached manager apk no longer verifies, searching\n");
+			cached_manager_apk_path[0] = 0;
 		}
 #ifdef KSU_MANAGER_PACKAGE
 		pr_info("Searching manager " KSU_MANAGER_PACKAGE "...\n");

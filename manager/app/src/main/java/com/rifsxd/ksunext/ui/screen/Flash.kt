@@ -100,8 +100,10 @@ fun FlashScreen(
     flashIt: FlashIt
 ) {
 
-    var text by rememberSaveable { mutableStateOf("") }
-    val logContent = rememberSaveable { StringBuilder() }
+    // Log stays in memory only: rememberSaveable would put the whole log in
+    // the saved-instance-state Bundle (TransactionTooLarge on large logs).
+    var text by remember { mutableStateOf("") }
+    val logContent = remember { StringBuilder() }
     var showFloatAction by rememberSaveable { mutableStateOf(false) }
 
     val snackBarHost = LocalSnackbarHost.current
@@ -215,27 +217,38 @@ fun FlashScreen(
             }
         }
 
-        // Consume output on the main coroutine; root-shell callbacks never mutate Compose state.
+        // Consume output on the main coroutine, batched per drain;
+        // root-shell callbacks never mutate Compose state.
         for ((isError, line) in output) {
-            if (isError) {
-                logContent.append(line).append("\n")
-            } else {
-                val lineText = "$line\n"
-                if (lineText.startsWith("[H[J")) { // clear command
-                    text = lineText.substring(6)
-                } else {
-                    text += lineText
+            var display = text
+            var currentIsError = isError
+            var currentLine = line
+            while (true) {
+                appendCappedLog(logContent, currentLine + "\n")
+                if (!currentIsError) {
+                    val lineText = currentLine + "\n"
+                    display = if (lineText.startsWith("\u001b[H\u001b[J")) { // clear command
+                        lineText.substring(6)
+                    } else {
+                        appendCappedLog(display, lineText)
+                    }
                 }
-                logContent.append(line).append("\n")
+                val next = output.tryReceive().getOrNull() ?: break
+                currentIsError = next.first
+                currentLine = next.second
             }
+            text = display
         }
 
         val result = operation.await()
         if (result.code != 0) {
-            text += context.getString(R.string.flash_error_output, result.code, result.err)
+            text = appendCappedLog(
+                text,
+                context.getString(R.string.flash_error_output, result.code, result.err)
+            )
         }
         if (result.showReboot) {
-            text += "\n\n\n"
+            text = appendCappedLog(text, "\n\n\n")
             showFloatAction = true
         }
         flashing = if (result.code == 0) FlashingStatus.SUCCESS else FlashingStatus.FAILED

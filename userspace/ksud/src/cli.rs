@@ -323,11 +323,9 @@ enum Module {
         command: PreinitCmd,
     },
 
-    /// manage module configuration
+    /// manage module configuration (own module only; the internal.*
+    /// namespace is ksud-internal and not reachable from the CLI)
     Config {
-        /// target internal module name (resolved as internal.<name>)
-        #[arg(long)]
-        internal: Option<String>,
         #[command(subcommand)]
         command: ModuleConfigCmd,
     },
@@ -621,19 +619,23 @@ pub fn run() -> Result<()> {
                     PreinitCmd::Reset => crate::preinit::reset_bootcount(),
                 },
                 Module::Risk { command } => match command {
-                    RiskCmd::Enable => risk::set_risk_detection_enabled(true),
-                    RiskCmd::Disable => risk::set_risk_detection_enabled(false),
+                    // A module (e.g. from customize.sh) must not be able to
+                    // switch off risk detection for the modules after it.
+                    RiskCmd::Enable => utils::ensure_not_module_context("risk detection toggle")
+                        .and_then(|()| risk::set_risk_detection_enabled(true)),
+                    RiskCmd::Disable => {
+                        utils::ensure_not_module_context("risk detection toggle")
+                            .and_then(|()| risk::set_risk_detection_enabled(false))
+                    }
                     RiskCmd::Status => risk::risk_detection_status(),
                 },
-                Module::Config { internal, command } => {
-                    let module_id = match internal {
-                        Some(internal_name) => format!("internal.{internal_name}"),
-                        None => std::env::var("KSU_MODULE").map_err(|_| {
-                            anyhow::anyhow!(
-                                "This command must be run in the context of a module or passed --internal <name>"
-                            )
-                        })?,
-                    };
+                Module::Config { command } => {
+                    let module_id = utils::module_context_id().ok_or_else(|| {
+                        anyhow::anyhow!("This command must be run in the context of a module")
+                    })?;
+                    if module_id.starts_with("internal.") {
+                        anyhow::bail!("the internal.* config namespace is not accessible");
+                    }
                     crate::module::validate_module_id(&module_id)?;
 
                     match command {
@@ -873,9 +875,13 @@ pub fn run() -> Result<()> {
             SusfsAction::Unload => crate::susfsd::unload(),
             SusfsAction::Autoload { command } => match command {
                 SusfsAutoloadAction::Enable { kmi } => {
+                    utils::ensure_not_module_context("SUSFS autoload toggle")?;
                     susfsd::set_autoload(true, kmi.as_deref())
                 }
-                SusfsAutoloadAction::Disable => susfsd::set_autoload(false, None),
+                SusfsAutoloadAction::Disable => {
+                    utils::ensure_not_module_context("SUSFS autoload toggle")?;
+                    susfsd::set_autoload(false, None)
+                }
                 SusfsAutoloadAction::Status => {
                     println!("{}", if susfsd::autoload_enabled()? { "enabled" } else { "disabled" });
                     Ok(())

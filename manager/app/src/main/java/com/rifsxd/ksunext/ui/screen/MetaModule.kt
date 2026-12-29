@@ -44,6 +44,7 @@ import com.rifsxd.ksunext.R
 import com.rifsxd.ksunext.ui.util.LocalSnackbarHost
 import com.rifsxd.ksunext.ui.screen.FlashIt
 import com.rifsxd.ksunext.ui.util.download
+import com.rifsxd.ksunext.ui.util.isHttpsUrl
 import com.rifsxd.ksunext.ui.util.DownloadListener
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -132,6 +133,8 @@ fun MetaModuleScreen(navigator: DestinationsNavigator) {
     suspend fun fetchMetaModulesFromJson(jsonUrl: String): List<MetaModule>? {
         return withContext(Dispatchers.IO) {
             try {
+                // Repo JSON decides what gets flashed as root: HTTPS only.
+                if (!isHttpsUrl(jsonUrl)) return@withContext null
                 val conn = URL(jsonUrl).openConnection() as java.net.HttpURLConnection
                 conn.connectTimeout = NET_CONNECT_TIMEOUT_MS
                 conn.readTimeout = NET_READ_TIMEOUT_MS
@@ -617,6 +620,7 @@ private fun TopBar(
 private suspend fun fetchLatestReleaseInfo(repoUrl: String): ReleaseInfo? {
     return withContext(Dispatchers.IO) {
         try {
+            if (!isHttpsUrl(repoUrl)) return@withContext null
             val stars = try {
                 val htmlConn = URL(repoUrl).openConnection() as java.net.HttpURLConnection
                 htmlConn.connectTimeout = NET_CONNECT_TIMEOUT_MS

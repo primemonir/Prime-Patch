@@ -15,6 +15,7 @@
 #include <linux/compiler_types.h>
 #include <linux/hashtable.h>
 #include <linux/kref.h>
+#include <linux/module.h>
 
 #include "klog.h" // IWYU pragma: keep
 #include "ksu.h"
@@ -301,6 +302,10 @@ bool __ksu_is_allow_uid_for_current(uid_t uid)
     }
     return ksu_is_uid_granted_root(uid);
 }
+/* Exported for the susfs LKM, which resolves it with symbol_get() so a
+ * module reference pins kernelsu while the saved pointer is callable
+ * (unload then fails instead of leaving a dangling pointer). */
+EXPORT_SYMBOL_GPL(__ksu_is_allow_uid_for_current);
 
 bool ksu_uid_should_umount(uid_t uid)
 {
@@ -336,6 +341,7 @@ bool ksu_uid_should_umount(uid_t uid)
     return res;
 #endif
 }
+EXPORT_SYMBOL_GPL(ksu_uid_should_umount);
 
 void ksu_put_app_profile(struct app_profile *profile)
 {
@@ -528,8 +534,8 @@ void ksu_load_allow_list()
 	loff_t off = 0;
 	ssize_t ret = 0;
 	struct file *fp = NULL;
-	u32 magic;
-	u32 version;
+	u32 magic = 0;
+	u32 version = 0;
 	size_t app_profile_size;
 
 	// load allowlist now!
@@ -569,9 +575,16 @@ void ksu_load_allow_list()
 
 		if (ret != app_profile_size) {
 			if (ret != 0)
-				pr_info("load_allow_list read err: %zd\n", ret);
+				pr_err("load_allow_list truncated record: %zd of %zu bytes, ignoring tail\n", ret, app_profile_size);
 			break;
 		}
+
+		if (strnlen(profile.key, sizeof(profile.key)) == sizeof(profile.key)) {
+			/* Unterminated key from disk: never print or install it. */
+			pr_err("load_allow_list: profile with unterminated key skipped\n");
+			continue;
+		}
+		profile.key[sizeof(profile.key) - 1] = '\0';
 
 		migrate_profile(version, &profile);
 

@@ -47,7 +47,9 @@ import com.rifsxd.ksunext.ui.component.profile.TemplateConfig
 import com.rifsxd.ksunext.ui.util.*
 import com.rifsxd.ksunext.ui.viewmodel.SuperUserViewModel
 import com.rifsxd.ksunext.ui.viewmodel.getTemplateInfoById
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * @author weishu
@@ -81,12 +83,21 @@ fun AppProfileScreen(
 
     val packageName = appInfo.packageName
     val profileKey = appInfo.profileKey
-    val initialProfile = Natives.getAppProfile(profileKey, appInfo.uid)
-    if (initialProfile.allowSu) {
-        initialProfile.rules = getSepolicy(profileKey)
+    val initialProfile = remember(profileKey, appInfo.uid) {
+        Natives.getAppProfile(profileKey, appInfo.uid)
     }
     var profile by rememberSaveable {
         mutableStateOf(initialProfile)
+    }
+    // Sepolicy comes from a root shell: load it off the main thread instead
+    // of during composition (previously re-run on every recomposition).
+    LaunchedEffect(profileKey) {
+        if (initialProfile.allowSu) {
+            val rules = withContext(Dispatchers.IO) { getSepolicy(profileKey) }
+            if (profile.allowSu && profile.rules.isEmpty() && rules.isNotEmpty()) {
+                profile = profile.copy(rules = rules)
+            }
+        }
     }
 
     val scrollState = LocalScrollState.current
@@ -332,6 +343,7 @@ private fun AppMenuBox(packageName: String, content: @Composable () -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     var touchPoint: Offset by remember { mutableStateOf(Offset.Zero) }
     val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
 
     BoxWithConstraints(
         Modifier
@@ -361,21 +373,21 @@ private fun AppMenuBox(packageName: String, content: @Composable () -> Unit) {
                 text = { Text(stringResource(id = R.string.launch_app)) },
                 onClick = {
                     expanded = false
-                    launchApp(packageName)
+                    scope.launch(Dispatchers.IO) { launchApp(packageName) }
                 },
             )
             DropdownMenuItem(
                 text = { Text(stringResource(id = R.string.force_stop_app)) },
                 onClick = {
                     expanded = false
-                    forceStopApp(packageName)
+                    scope.launch(Dispatchers.IO) { forceStopApp(packageName) }
                 },
             )
             DropdownMenuItem(
                 text = { Text(stringResource(id = R.string.restart_app)) },
                 onClick = {
                     expanded = false
-                    restartApp(packageName)
+                    scope.launch(Dispatchers.IO) { restartApp(packageName) }
                 },
             )
         }

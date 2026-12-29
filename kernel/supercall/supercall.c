@@ -4,6 +4,8 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/kprobes.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/pid.h>
 #include <linux/slab.h>
 #include <linux/syscalls.h>
@@ -119,6 +121,97 @@ static void ksu_install_fd_tw_func(struct callback_head *cb)
     kfree(tw);
 }
 
+/* All reboot-magic commands run in task_work, never in the kprobe
+ * pre-handler: kprobe context has preemption off, so copy_to/from_user,
+ * strncpy_from_user and down_write(&uts_sem) there can fault/sleep.
+ * task_work (TWA_RESUME) runs on the syscall-exit path in process context,
+ * before userspace resumes, so the reply write is still visible to the
+ * caller exactly as before. */
+struct ksu_reboot_tw {
+    struct callback_head cb;
+    int magic2;
+    unsigned int cmd;
+    unsigned long arg4;
+};
+
+static DEFINE_MUTEX(ksu_spoof_uname_mutex);
+static char ksu_original_release_buf[65];
+static char ksu_original_version_buf[65];
+
+static void ksu_reboot_tw_func(struct callback_head *cb)
+{
+    struct ksu_reboot_tw *tw = container_of(cb, struct ksu_reboot_tw, cb);
+    unsigned int cmd = tw->cmd;
+    unsigned long arg4 = tw->arg4;
+    unsigned long reply = arg4;
+
+    /* Re-check in process context: only root is allowed for these. */
+    if (current_uid().val != 0)
+        goto out;
+
+    if (tw->magic2 == CHANGE_MANAGER_UID) {
+        pr_info("sys_reboot: ksu_set_manager_appid to: %d\n", cmd);
+        ksu_set_manager_appid(cmd);
+        if (cmd == ksu_get_manager_appid()) {
+            if (copy_to_user((void __user *)arg4, &reply, sizeof(reply)))
+                pr_info("sys_reboot: reply fail\n");
+        }
+    } else if (tw->magic2 == GET_SULOG_DUMP_V2) {
+        if (!ksu_sulog_handle_compat_dump((void __user *)arg4)) {
+            if (copy_to_user((void __user *)arg4, &reply, sizeof(reply)))
+                pr_info("sys_reboot: reply fail\n");
+        }
+    } else if (tw->magic2 == CHANGE_KSUVER) {
+        pr_info("sys_reboot: ksu_change_ksuver to: %d\n", cmd);
+        ksuver_override = cmd;
+        if (copy_to_user((void __user *)arg4, &reply, sizeof(reply)))
+            pr_info("sys_reboot: reply fail\n");
+    } else if (tw->magic2 == CHANGE_SPOOF_UNAME) {
+        char release_buf[65];
+        char version_buf[65];
+        void __user **ppptr = (void __user **)arg4;
+        uint64_t u_pptr = 0;
+        uint64_t u_ptr = 0;
+
+        if (copy_from_user(&u_pptr, ppptr, sizeof(u_pptr)))
+            goto out;
+        if (copy_from_user(&u_ptr, (void __user *)u_pptr, sizeof(u_ptr)))
+            goto out;
+        if (strncpy_from_user(release_buf, (char __user *)u_ptr, sizeof(release_buf)) < 0)
+            goto out;
+        release_buf[sizeof(release_buf) - 1] = '\0';
+        if (strncpy_from_user(version_buf, (char __user *)(u_ptr + strlen(release_buf) + 1),
+                              sizeof(version_buf)) < 0)
+            goto out;
+        version_buf[sizeof(version_buf) - 1] = '\0';
+
+        mutex_lock(&ksu_spoof_uname_mutex);
+        if (ksu_original_release_buf[0] == '\0') {
+            struct new_utsname *u_curr = utsname();
+
+            strscpy(ksu_original_release_buf, u_curr->release, sizeof(ksu_original_release_buf));
+            strscpy(ksu_original_version_buf, u_curr->version, sizeof(ksu_original_version_buf));
+        }
+        if (!strcmp(release_buf, "default") || !strcmp(version_buf, "default")) {
+            memcpy(release_buf, ksu_original_release_buf, sizeof(release_buf));
+            memcpy(version_buf, ksu_original_version_buf, sizeof(version_buf));
+        }
+        pr_info("sys_reboot: spoofing kernel to: %s - %s\n", release_buf, version_buf);
+        down_write(&uts_sem);
+        strscpy(utsname()->release, release_buf, sizeof(utsname()->release));
+        strscpy(utsname()->version, version_buf, sizeof(utsname()->version));
+        up_write(&uts_sem);
+        mutex_unlock(&ksu_spoof_uname_mutex);
+
+        if (copy_to_user((void __user *)arg4, &reply, sizeof(reply)))
+            pr_info("sys_reboot: reply fail\n");
+    }
+
+out:
+    module_put(THIS_MODULE);
+    kfree(tw);
+}
+
 static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
 {
     struct pt_regs *real_regs = PT_REAL_REGS(regs);
@@ -126,7 +219,6 @@ static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
     int magic2 = (int)PT_REGS_PARM2(real_regs);
     unsigned int cmd = (unsigned int)PT_REGS_PARM3(real_regs);
     unsigned long arg4 = (unsigned long)PT_REGS_SYSCALL_PARM4(real_regs);
-    unsigned long reply = (unsigned long)arg4;
 
     /* Check if this is a request to install KSU fd */
     if (magic1 == KSU_INSTALL_MAGIC1 && magic2 == KSU_INSTALL_MAGIC2) {
@@ -143,121 +235,34 @@ static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
             kfree(tw);
             pr_warn("install fd add task_work failed\n");
         }
-    }
-
-    if (magic2 == CHANGE_MANAGER_UID) {
-        /* only root is allowed for this command */
-        if (current_uid().val != 0)
-            return 0;
-
-        pr_info("sys_reboot: ksu_set_manager_appid to: %d\n", cmd);
-        ksu_set_manager_appid(cmd);
-
-        if (cmd == ksu_get_manager_appid()) {
-            if (copy_to_user((void __user *)arg4, &reply, sizeof(reply)))
-                pr_info("sys_reboot: reply fail\n");
-        }
-
         return 0;
     }
 
-    if (magic2 == GET_SULOG_DUMP_V2) {
-        if (current_uid().val != 0)
-            return 0;
+    if (magic2 != CHANGE_MANAGER_UID && magic2 != GET_SULOG_DUMP_V2 &&
+        magic2 != CHANGE_KSUVER && magic2 != CHANGE_SPOOF_UNAME)
+        return 0;
+    if (current_uid().val != 0)
+        return 0;
 
-        int ret = ksu_sulog_handle_compat_dump((void __user *)arg4);
-        if (ret)
-            return 0;
+    /* Defer: no user copy / sleeping lock in kprobe context (see above).
+     * Hold a module reference so unload cannot free the callback. */
+    if (!try_module_get(THIS_MODULE))
+        return 0;
+    struct ksu_reboot_tw *tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
 
-        if (copy_to_user((void __user *)arg4, &reply, sizeof(reply) ))
-            return 0;
+    if (!tw) {
+        module_put(THIS_MODULE);
+        return 0;
     }
-
-    if (magic2 == CHANGE_KSUVER) {
-        if (current_uid().val != 0)
-            return 0;
-
-        pr_info("sys_reboot: ksu_change_ksuver to: %d\n", cmd);
-        ksuver_override = cmd;
-
-        if (copy_to_user((void __user *)arg4, &reply, sizeof(reply) ))
-            return 0;
+    tw->magic2 = magic2;
+    tw->cmd = cmd;
+    tw->arg4 = arg4;
+    tw->cb.func = ksu_reboot_tw_func;
+    if (task_work_add(current, &tw->cb, TWA_RESUME)) {
+        module_put(THIS_MODULE);
+        kfree(tw);
+        pr_warn("reboot command add task_work failed\n");
     }
-
-    // WARNING!!! triple ptr zone! ***
-    // https://wiki.c2.com/?ThreeStarProgrammer
-    if (magic2 == CHANGE_SPOOF_UNAME) {
-        // only root is allowed for this command
-        if (current_uid().val != 0)
-            return 0;
-
-        char release_buf[65];
-        char version_buf[65];
-        static char original_release_buf[65] = {0};
-        static char original_version_buf[65] = {0};
-
-        // basically void * void __user * void __user *arg
-        void __user **ppptr = (void __user **)arg4;
-
-        // user pointer storage
-        // init this as zero so this works on 32-on-64 compat (LE)
-        uint64_t u_pptr = 0;
-        uint64_t u_ptr = 0;
-
-        pr_info("sys_reboot: ppptr: 0x%lx \n", (uintptr_t)ppptr);
-
-        // arg here is ***, pull out user-space ** via copy_from_user
-        if (copy_from_user(&u_pptr, ppptr, sizeof(u_pptr)))
-            return 0;
-
-        pr_info("sys_reboot: u_pptr: 0x%lx \n", (uintptr_t)u_pptr);
-
-        // now we got the __user **
-        // we cannot dereference this as this is __user
-        // we just do another copy_from_user to get it
-        if (copy_from_user(&u_ptr, (void __user *)u_pptr, sizeof(u_ptr)))
-            return 0;
-
-        pr_info("sys_reboot: u_ptr: 0x%lx \n", (uintptr_t)u_ptr);
-
-        // for release
-        if (strncpy_from_user(release_buf, (char __user *)u_ptr, sizeof(release_buf)) < 0)
-            return 0;
-        release_buf[sizeof(release_buf) - 1] = '\0';
-
-        // for version
-        if (strncpy_from_user(version_buf, (char __user *)(u_ptr + strlen(release_buf) + 1), sizeof(version_buf)) < 0)
-            return 0;
-        version_buf[sizeof(version_buf) - 1] = '\0';
-
-        if (original_release_buf[0] == '\0') {
-            struct new_utsname *u_curr = utsname();
-            // we save current version as the original before modifying
-            strscpy(original_release_buf, u_curr->release, sizeof(original_release_buf));
-            strscpy(original_version_buf, u_curr->version, sizeof(original_version_buf));
-            pr_info("sys_reboot: original uname saved: %s %s\n", original_release_buf, original_version_buf);
-        }
-
-        // so user can reset
-        if (!strcmp(release_buf, "default") || !strcmp(version_buf, "default") ) {
-            memcpy(release_buf, original_release_buf, sizeof(release_buf));
-            memcpy(version_buf, original_version_buf, sizeof(version_buf));
-        }
-
-        pr_info("sys_reboot: spoofing kernel to: %s - %s\n", release_buf, version_buf);
-
-        struct new_utsname *u = utsname();
-
-        down_write(&uts_sem);
-        strscpy(u->release, release_buf, sizeof(u->release));
-        strscpy(u->version, version_buf, sizeof(u->version));
-        up_write(&uts_sem);
-
-        // we write our confirmation on **
-        if (copy_to_user((void __user *)arg4, &reply, sizeof(reply)))
-            return 0;
-    }
-
     return 0;
 }
 
