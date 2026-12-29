@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 512 512">
+<defs>
+ <linearGradient id="ring" x1="60" y1="80" x2="430" y2="430" gradientUnits="userSpaceOnUse"><stop stop-color="#F044FF"/><stop offset=".42" stop-color="#6D43FF"/><stop offset=".72" stop-color="#1B9DFF"/><stop offset="1" stop-color="#23E5FF"/></linearGradient>
+ <linearGradient id="metal" x1="145" y1="120" x2="365" y2="400" gradientUnits="userSpaceOnUse"><stop stop-color="#FFFFFF"/><stop offset=".24" stop-color="#A9B9FF"/><stop offset=".52" stop-color="#F4F6FF"/><stop offset=".77" stop-color="#7A8EFF"/><stop offset="1" stop-color="#D8E4FF"/></linearGradient>
+ <linearGradient id="left" x1="130" y1="170" x2="270" y2="360" gradientUnits="userSpaceOnUse"><stop stop-color="#FF4BFA"/><stop offset=".55" stop-color="#9A35FF"/><stop offset="1" stop-color="#522DFF"/></linearGradient>
+ <linearGradient id="right" x1="250" y1="180" x2="380" y2="370" gradientUnits="userSpaceOnUse"><stop stop-color="#41F4FF"/><stop offset=".45" stop-color="#168DFF"/><stop offset="1" stop-color="#4353FF"/></linearGradient>
+ <filter id="glow" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="7" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+</defs>
+<!-- precision orbit ring -->
+<circle cx="256" cy="256" r="208" fill="#070B1B" fill-opacity=".8" stroke="#111A3A" stroke-width="17"/>
+<circle cx="256" cy="256" r="208" fill="none" stroke="url(#ring)" stroke-width="8"/>
+<circle cx="256" cy="256" r="190" fill="none" stroke="#91A8FF" stroke-opacity=".18" stroke-width="2"/>
+<!-- crown / prime signal -->
+<path d="M204 94 L230 119 L256 76 L282 119 L308 94 L300 139 L212 139 Z" fill="url(#metal)" stroke="url(#ring)" stroke-width="4" stroke-linejoin="round" filter="url(#glow)"/>
+<!-- interlocked angular PP monogram: left P -->
+<path d="M124 168 H239 C286 168 308 194 308 230 C308 266 281 289 239 289 H202 V367 H145 V218 H239 C251 218 257 223 257 231 C257 239 251 243 239 243 H202 V289 H239 C281 289 308 266 308 230" fill="url(#left)" stroke="#F5B8FF" stroke-opacity=".75" stroke-width="3" stroke-linejoin="round"/>
+<!-- right P, interlocked and offset -->
+<path d="M266 192 H339 C379 192 398 215 398 246 C398 278 375 298 339 298 H322 V369 H271 V254 H339 C347 254 351 251 351 246 C351 241 347 238 339 238 H289 Z" fill="url(#right)" stroke="#A8F8FF" stroke-opacity=".85" stroke-width="3" stroke-linejoin="round"/>
+<!-- cutting energy slash joins the two forms -->
+<path d="M300 145 L251 252 H282 L229 358 L341 230 H303 L329 177 Z" fill="url(#metal)" stroke="#FFFFFF" stroke-opacity=".8" stroke-width="2" stroke-linejoin="round" filter="url(#glow)"/>
+<!-- tiny cyan status spark -->
+<path d="M256 35 L262 48 L276 54 L262 60 L256 74 L250 60 L236 54 L250 48 Z" fill="#52F5FF" filter="url(#glow)"/>
+</svg>

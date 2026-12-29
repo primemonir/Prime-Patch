@@ -1,0 +1,17 @@
+.idea
+.vscode
+CLAUDE.md
+AGENTS.md
+.DS_Store
+/userspace/ksud/.lkm_image_bootstrap.o
+*.keystore
+*.jks
+key.properties
+sign.properties
+local.properties
+manager/app/build/
+manager/build/
+.gradle/
+userspace/ksud/target/
+*.apk
+manager/app/src/main/jniLibs/*/libksud.so
