@@ -49,7 +49,8 @@ class WebUIActivity : FragmentActivity() {
     private var webviewInterface: WebViewInterface? = null
     private var webUiStarted = false
     private var moduleDirPath: String = ""
-    private val rootShell by lazy { createRootShell(true) }
+    private var rootShellCreated = false
+    private val rootShell by lazy { rootShellCreated = true; createRootShell(true) }
     private var webView: WebView? = null
     private lateinit var container: FrameLayout
     private lateinit var insets: Insets
@@ -602,7 +603,7 @@ class WebUIActivity : FragmentActivity() {
         runCatching { webviewInterface?.destroy() }
         webviewInterface = null
         runCatching {
-            if (::rootShell.isInitialized) rootShell.close()
+            if (rootShellCreated) rootShell.close()
         }
         super.onDestroy()
     }
