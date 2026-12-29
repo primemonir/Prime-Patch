@@ -602,7 +602,7 @@ class WebUIActivity : FragmentActivity() {
         runCatching { webviewInterface?.destroy() }
         webviewInterface = null
         runCatching {
-            if (::rootShell.isInitialized()) rootShell.close()
+            if (::rootShell.isInitialized) rootShell.close()
         }
         super.onDestroy()
     }
