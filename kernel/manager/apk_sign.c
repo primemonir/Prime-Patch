@@ -9,6 +9,7 @@
 #ifdef CONFIG_KSU_DEBUG
 #include <linux/moduleparam.h>
 #endif
+#include <crypto/algapi.h>
 #include <crypto/hash.h>
 #include <linux/crypto.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
