@@ -1,5 +1,7 @@
 # Prime Patch
 
+<p align="center"><img src="assets/prime-patch-logo.png" width="160" alt="Prime Patch logo"></p>
+
 **Prime Patch** — Android root management app by **Prime Monir** (প্রাইম মনির).
 Patch, flash, and manage kernel-level root from one clean manager.
 
@@ -43,6 +45,15 @@ app can claim root control.
 ⚠️ **সতর্কতা:** প্রথম test spare/নিজের ফোনে করো, customer-এর ফোনে সরাসরি নয়।
 ভুল image flash করলে bootloop হতে পারে — stock firmware আর recovery path
 আগে থেকে তৈরি রাখো। Bootloader unlock ছাড়া flash হবে না, unlock-এ data wipe হয়।
+
+## Developer — Prime Monir
+
+- Website: https://prime-web.netlify.app/
+- YouTube: https://youtube.com/@pm-tech01
+- Telegram: https://t.me/Primemonir
+- GitHub: https://github.com/primemonir
+
+> কথার চেয়ে কাজেই আমার পরিচয়
 
 ## Build from source
 

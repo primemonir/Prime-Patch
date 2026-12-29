@@ -316,13 +316,21 @@ class MainActivity : FragmentActivity() {
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.Center
                             ) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_ksu_next),
+                                androidx.compose.foundation.Image(
+                                    painter = painterResource(R.drawable.prime_patch_logo),
                                     contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier
                                         .size(120.dp)
                                         .graphicsLayer { rotationZ = splashRotation }
+                                )
+                                androidx.compose.material3.Text(
+                                    text = "Prime Patch",
+                                    style = MaterialTheme.typography.headlineMedium,
+                                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
+                                )
+                                androidx.compose.material3.Text(
+                                    text = "কথার চেয়ে কাজেই আমার পরিচয়",
+                                    style = MaterialTheme.typography.bodyMedium
                                 )
                             }
                         }

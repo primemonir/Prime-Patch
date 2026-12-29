@@ -749,10 +749,11 @@ private fun TopBar(
                     }
                 }
             ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_ksu_next),
+                androidx.compose.foundation.Image(
+                    painter = painterResource(R.drawable.prime_patch_logo),
                     contentDescription = null,
                     modifier = Modifier
+                        .size(32.dp)
                         .padding(end = 8.dp)
                         .graphicsLayer {
                             rotationZ = rotation

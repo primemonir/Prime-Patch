@@ -150,15 +150,14 @@ private fun AboutHeader() {
                 modifier = Modifier
                     .size(72.dp)
                     .scale(if (motionEnabled) pulse else 1f),
-                color = colorResource(id = R.color.ic_launcher_background),
+                color = Color.Black,
                 shape = CircleShape,
                 shadowElevation = 8.dp
             ) {
                 Image(
-                    painter = painterResource(id = R.drawable.prime_patch_launcher_foreground),
+                    painter = painterResource(id = R.drawable.prime_patch_logo),
                     contentDescription = null,
                     modifier = Modifier
-                        .scale(1.5f)
                         .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
                         .drawWithContent {
                             drawContent()
@@ -191,7 +190,7 @@ private fun AboutHeader() {
             )
             Spacer(Modifier.height(6.dp))
             Text(
-                text = "Smart. Secure. Powerful root management.",
+                text = "কথার চেয়ে কাজেই আমার পরিচয়",
                 color = Color.White.copy(alpha = 0.92f),
                 fontSize = 14.sp,
                 textAlign = TextAlign.Center
@@ -275,10 +274,22 @@ private fun AboutBody() {
                     Text("Email support")
                 }
                 Button(
-                    onClick = { uriHandler.openUri("https://t.me/Primemonir2") },
+                    onClick = { uriHandler.openUri("https://t.me/Primemonir") },
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Telegram")
+                }
+                Button(
+                    onClick = { uriHandler.openUri("https://youtube.com/@pm-tech01") },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("YouTube")
+                }
+                Button(
+                    onClick = { uriHandler.openUri("https://github.com/primemonir/Prime-Patch") },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("GitHub — Source Code")
                 }
             }
         }
@@ -295,6 +306,14 @@ private fun AboutBody() {
         Text(
             text = "Based on $UPSTREAM_NAME",
             style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.fillMaxWidth(),
+            textAlign = TextAlign.Center
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = "Open source under GPL-3.0 · Prime Monir",
+            style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.fillMaxWidth(),
             textAlign = TextAlign.Center
