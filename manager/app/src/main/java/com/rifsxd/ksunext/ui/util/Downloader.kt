@@ -118,17 +118,60 @@ fun download(
     pendingDownloads[downloadId] = expectedHash ?: ""
 }
 
-const val PRIME_UPDATE_API_URL = ""
+/** Prime Web App Update System — primary source (Prime, 2026-12-30). */
+const val PRIME_WEB_UPDATE_URL =
+    "https://primemonir.netlify.app/api/app-updates?app=prime-patch"
+
+/** GitHub releases — fallback source when Prime Web has no entry. */
+const val PRIME_UPDATE_API_URL =
+    "https://api.github.com/repos/primemonir/Prime-Patch/releases/latest"
+
+/**
+ * Serial APK names (PrimePatchV100-8.apk) map to versionCode:
+ * serial -1 = 120008 … -6 = 120013, -7 = 120014, -8 = 120015.
+ */
+private fun primeSerialVersionCode(fileName: String): Int? =
+    Regex("""PrimePatchV100-(\d+)\.apk$""", RegexOption.IGNORE_CASE)
+        .find(fileName)?.groupValues?.get(1)?.toIntOrNull()?.let { 120007 + it }
+
+private fun fetchJson(url: String): org.json.JSONObject? = runCatching {
+    ksuApp.okhttpClient.newCall(
+        okhttp3.Request.Builder().url(url)
+            .header("Accept", "application/json")
+            .header("User-Agent", "PrimePatch")
+            .build()
+    ).execute().use { response ->
+        if (!response.isSuccessful) return null
+        response.body?.string()?.let { org.json.JSONObject(it) }
+    }
+}.getOrNull()
+
+/** Prime Web first: { app: { latestVersionCode, updateUrl, changelog[] } }. */
+private fun checkPrimeWebVersion(): LatestVersionInfo? {
+    val app = fetchJson(PRIME_WEB_UPDATE_URL)?.optJSONObject("app") ?: return null
+    val code = app.optInt("latestVersionCode", 0)
+    val updateUrl = app.optString("updateUrl")
+    if (code <= 0 || !isHttpsUrl(updateUrl)) return null
+    val changelog = app.optJSONArray("changelog")?.let { arr ->
+        (0 until arr.length()).joinToString("\n") { "• ${arr.optString(it)}" }
+    } ?: app.optString("changelog")
+    return LatestVersionInfo(code, updateUrl, changelog, app.optString("latestVersionName"))
+}
 
 fun checkNewVersion(preferSpoofed: Boolean? = null): LatestVersionInfo {
-    // Next version updates
-    // Set this to "https://api.github.com/repos/<you>/<repo>/releases/latest" once you publish releases.
+    // Dual-source: Prime Web first, GitHub releases fallback.
+    checkPrimeWebVersion()?.let { return it }
     val url = PRIME_UPDATE_API_URL
     // default null value if failed
     val defaultValue = LatestVersionInfo()
     if (url.isBlank()) return defaultValue
     runCatching {
-        ksuApp.okhttpClient.newCall(okhttp3.Request.Builder().url(url).build()).execute()
+        ksuApp.okhttpClient.newCall(
+            okhttp3.Request.Builder().url(url)
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "PrimePatch")
+                .build()
+        ).execute()
             .use { response ->
                 if (!response.isSuccessful) {
                     return defaultValue
@@ -150,10 +193,23 @@ fun checkNewVersion(preferSpoofed: Boolean? = null): LatestVersionInfo {
                     if (!isApk) continue
 
                     val regex = Regex("v(.+?)_(\\d+)-")
-                    val matchResult = regex.find(name) ?: continue
-                    val versionName = matchResult.groupValues[1]
-                    val versionCode = matchResult.groupValues[2]
+                    val matchResult = regex.find(name)
+                    val serialCode = primeSerialVersionCode(name)
+                    val versionName: String
+                    val versionCode: String
+                    when {
+                        matchResult != null -> {
+                            versionName = matchResult.groupValues[1]
+                            versionCode = matchResult.groupValues[2]
+                        }
+                        serialCode != null -> {
+                            versionName = "1.0.0"
+                            versionCode = serialCode.toString()
+                        }
+                        else -> continue
+                    }
                     val downloadUrl = asset.getString("browser_download_url")
+                    if (!isHttpsUrl(downloadUrl)) continue
                     
                     val isSpoofed = name.contains("spoofed", ignoreCase = true)
                     val apkInfo = Triple(versionName, versionCode, downloadUrl)
@@ -165,10 +221,13 @@ fun checkNewVersion(preferSpoofed: Boolean? = null): LatestVersionInfo {
                     }
                 }
                 
+                // Highest versionCode wins, not list order.
+                val main = mainApk.maxByOrNull { it.second.toIntOrNull() ?: 0 }
+                val spoofed = spoofedApk.maxByOrNull { it.second.toIntOrNull() ?: 0 }
                 val selectedApk = when (preferSpoofed) {
-                    true -> spoofedApk.firstOrNull() ?: mainApk.firstOrNull()
-                    false -> mainApk.firstOrNull() ?: spoofedApk.firstOrNull()
-                    null -> mainApk.firstOrNull() ?: spoofedApk.firstOrNull() // Default to main
+                    true -> spoofed ?: main
+                    false -> main ?: spoofed
+                    null -> main ?: spoofed // Default to main
                 }
                 
                 if (selectedApk != null) {

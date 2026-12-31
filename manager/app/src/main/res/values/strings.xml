@@ -186,6 +186,13 @@
     <string name="settings_secure_screen_summary">Hide Prime Patch from screenshots, screen recording and the recent apps preview. Applies on next launch.</string>
     <string name="settings_check_update">Check for updates</string>
     <string name="settings_check_update_summary">Automatically check for updates when opening the app.</string>
+    <string name="settings_update_now">Check for updates now</string>
+    <string name="settings_update_now_summary">Current version %1$s (%2$d). Tap to check Prime Web, then GitHub.</string>
+    <string name="settings_update_checking">Checking for updates…</string>
+    <string name="settings_update_up_to_date">App Already Up To Date — Latest Version</string>
+    <string name="settings_update_available">Update available: %1$s (%2$d)</string>
+    <string name="settings_update_download">Download update</string>
+    <string name="settings_update_failed">Update check failed. Check your internet connection and try again.</string>
     <string name="grant_root_failed">Failed to grant root! Tap to restart manager process.</string>
     <string name="action">Action</string>
     <string name="module_action_confirm">Run the action script of module %1$s as root?</string>

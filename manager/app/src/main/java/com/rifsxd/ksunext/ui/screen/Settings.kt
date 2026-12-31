@@ -27,6 +27,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.Article
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.*
@@ -904,6 +905,139 @@ private fun AppSettingsCard(
             ) {
                 prefs.edit { putBoolean("check_update", it) }
                 checkUpdate = it
+            }
+
+            // Manual update check (Prime, 2026-12-31): tap -> Prime Web
+            // first, GitHub releases fallback (see checkNewVersion).
+            var updateChecking by remember { mutableStateOf(false) }
+            var updateResult by remember {
+                mutableStateOf<com.rifsxd.ksunext.ui.util.module.LatestVersionInfo?>(null)
+            }
+            var updateCheckFailed by remember { mutableStateOf(false) }
+            val currentVersion = remember { getManagerVersion(context) }
+
+            ListItem(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(enabled = !updateChecking) {
+                        updateChecking = true
+                        scope.launch {
+                            val info = withContext(Dispatchers.IO) { checkNewVersion() }
+                            updateChecking = false
+                            if (info.versionCode <= 0) {
+                                updateCheckFailed = true
+                            } else {
+                                updateResult = info
+                            }
+                        }
+                    },
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                leadingContent = { Icon(Icons.Filled.SystemUpdate, null) },
+                headlineContent = {
+                    Text(
+                        text = stringResource(R.string.settings_update_now),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                },
+                supportingContent = {
+                    Text(
+                        if (updateChecking) {
+                            stringResource(R.string.settings_update_checking)
+                        } else {
+                            stringResource(
+                                R.string.settings_update_now_summary,
+                                currentVersion.first,
+                                currentVersion.second
+                            )
+                        }
+                    )
+                },
+                trailingContent = {
+                    if (updateChecking) {
+                        CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.AutoMirrored.Filled.ArrowForward, null)
+                    }
+                }
+            )
+
+            updateResult?.let { info ->
+                val isNewer = info.versionCode.toLong() > currentVersion.second
+                AlertDialog(
+                    onDismissRequest = { updateResult = null },
+                    title = {
+                        Text(
+                            if (isNewer) {
+                                stringResource(
+                                    R.string.settings_update_available,
+                                    info.versionTag.ifBlank { "1.0.0" },
+                                    info.versionCode
+                                )
+                            } else {
+                                stringResource(R.string.settings_update_up_to_date)
+                            }
+                        )
+                    },
+                    text = {
+                        Text(
+                            buildString {
+                                append(
+                                    stringResource(
+                                        R.string.settings_update_now_summary,
+                                        currentVersion.first,
+                                        currentVersion.second
+                                    )
+                                )
+                                if (isNewer && info.changelog.isNotBlank()) {
+                                    append("\n\n")
+                                    append(info.changelog)
+                                }
+                            }
+                        )
+                    },
+                    confirmButton = {
+                        if (isNewer && info.downloadUrl.isNotBlank()) {
+                            TextButton(onClick = {
+                                updateResult = null
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse(info.downloadUrl))
+                                    )
+                                }
+                            }) {
+                                Text(stringResource(R.string.settings_update_download))
+                            }
+                        } else {
+                            TextButton(onClick = { updateResult = null }) {
+                                Text(stringResource(android.R.string.ok))
+                            }
+                        }
+                    },
+                    dismissButton = if (isNewer) {
+                        {
+                            TextButton(onClick = { updateResult = null }) {
+                                Text(stringResource(android.R.string.cancel))
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                )
+            }
+
+            if (updateCheckFailed) {
+                AlertDialog(
+                    onDismissRequest = { updateCheckFailed = false },
+                    title = { Text(stringResource(R.string.settings_update_now)) },
+                    text = { Text(stringResource(R.string.settings_update_failed)) },
+                    confirmButton = {
+                        TextButton(onClick = { updateCheckFailed = false }) {
+                            Text(stringResource(android.R.string.ok))
+                        }
+                    }
+                )
             }
 
             var blockOverlayTouches by rememberSaveable {
