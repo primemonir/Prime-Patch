@@ -104,8 +104,12 @@ fun PrimeHubScreen(navigator: DestinationsNavigator) {
             val zygisk = runCatching { Natives.isZygiskEnabled() }.getOrDefault(false)
             val selinux = sh("getenforce").ifBlank { "unknown" }
             val kernel = sh("uname -r").ifBlank { "unknown" }
-            val kmi = Regex("""android\d+-\d+\.\d+""").find(kernel)?.value
-                ?: "non-GKI (no KMI — KernelPatch edition path)"
+            val kmiMatch = Regex("""(\d+\.\d+)\.\d+-(android\d+)-""").find(kernel)
+            val kmi = if (kmiMatch != null) {
+                "${kmiMatch.groupValues[2]}-${kmiMatch.groupValues[1]}"
+            } else {
+                "non-GKI (no KMI — KernelPatch edition path)"
+            }
             val kallsyms = yes("[ -r /proc/kallsyms ] && [ \$(head -c 20 /proc/kallsyms 2>/dev/null | grep -c 0000000000000000) -eq 0 ] && echo yes")
             val avb = sh("getprop ro.boot.verifiedbootstate").ifBlank { "unknown" }
             val slot = sh("getprop ro.boot.slot_suffix").ifBlank { "A/B n/a" }

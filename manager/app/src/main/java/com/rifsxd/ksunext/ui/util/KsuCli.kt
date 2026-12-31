@@ -9,6 +9,7 @@ import android.net.Uri
 import android.content.ContentValues
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.os.Parcelable
 import android.os.SystemClock
@@ -367,7 +368,7 @@ private fun runKsudDirect(
     val command = listOf(getKsuDaemonPath()) + args
     val process = try {
         ProcessBuilder(command)
-            .redirectErrorStream(false)
+            .redirectErrorStream(true)
             .start()
     } catch (error: Exception) {
         val msg = "Patch engine could not start: ${error.message ?: error.javaClass.simpleName}"
@@ -379,15 +380,8 @@ private fun runKsudDirect(
             process.inputStream.bufferedReader().forEachLine { onStdout(it) }
         }
     }
-    val errThread = Thread {
-        runCatching {
-            process.errorStream.bufferedReader().forEachLine { onStderr(it) }
-        }
-    }
     outThread.isDaemon = true
-    errThread.isDaemon = true
     outThread.start()
-    errThread.start()
     runCatching { process.outputStream.close() }
     // Heartbeat so the log never sits silent: if the engine stalls, the
     // user sees it is still running and for how long, then the timeout
@@ -409,8 +403,8 @@ private fun runKsudDirect(
         return FlashResult(1, msg, false)
     }
     outThread.join(2000)
-    errThread.join(2000)
     val code = process.exitValue()
+    onStdout("Patch engine finished (code $code).")
     return FlashResult(code, if (code == 0) "" else "Patch engine exited with code $code.", false)
 }
 
@@ -550,20 +544,51 @@ private fun copyUriToCache(uri: Uri, destination: File): String? =
     copyUriToCacheFast(uri, destination, null, checkBootHeader = false)
 
 /**
- * Selected-file copy — hang-6 rewrite (Prime, 2026-12-30 21:20: screen sat
- * on "Opening selected file…" 14s+, no heartbeat, no error).
- *
- * Root cause of the repeated hangs: the old path made THREE separate
- * provider calls before copying a byte — resolver.query() for name/size,
- * openInputStream() for the header check, then openFileDescriptor() for
- * the copy. Each call is a binder round-trip into whatever app supplied
- * the file; a slow/dead provider stalls every one of them, and the
- * cosmetic query bought nothing. Upstream KernelSU Next feels instant
- * because it opens the file once and copies.
- *
- * This path opens the file exactly ONCE (openFileDescriptor), reads the
- * size from fstat and the boot header from the same fd, then copies in
- * 8 MB channel chunks with progress. No query, no second open.
+ * Resolve a SAF document URI to a real filesystem path when possible
+ * (Downloads "raw:"/"msf:" ids, ExternalStorage "primary:" ids).
+ * Reading the file directly is what makes other managers feel instant:
+ * no content-provider IPC, no pipe, just a kernel copy. Returns null
+ * when there is no readable direct path (scoped storage) — caller then
+ * falls back to fd/stream copy through the provider grant.
+ */
+private fun resolveDirectPath(uri: Uri): File? = runCatching {
+    if (uri.scheme == "file") {
+        return@runCatching uri.path?.let { File(it) }?.takeIf { it.canRead() && it.length() > 0 }
+    }
+    if (!DocumentsContract.isDocumentUri(ksuApp, uri)) return@runCatching null
+    val id = DocumentsContract.getDocumentId(uri)
+    val file = when {
+        id.startsWith("raw:") -> File(id.removePrefix("raw:"))
+        id.startsWith("primary:") ->
+            File(Environment.getExternalStorageDirectory(), id.removePrefix("primary:"))
+        id.startsWith("msf:") -> {
+            val mediaId = id.removePrefix("msf:")
+            var path: String? = null
+            ksuApp.contentResolver.query(
+                MediaStore.Files.getContentUri("external"),
+                arrayOf(MediaStore.MediaColumns.DATA),
+                "${MediaStore.MediaColumns._ID}=?",
+                arrayOf(mediaId), null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) path = cursor.getString(0)
+            }
+            path?.let { File(it) }
+        }
+        else -> null
+    }
+    file?.takeIf { it.canRead() && it.length() > 0 }
+}.getOrNull()
+
+/**
+ * Selected-file copy — hang-8 rewrite (Prime, 2026-12-31: patch still
+ * sat 21s+ in -8). Order of attempts, fastest first:
+ *  1. Direct filesystem path (raw:/primary:/msf:) + channel transferTo
+ *     (sendfile) — bypasses the provider entirely.
+ *  2. Provider fd when it is a regular file: header inline, then
+ *     transferTo for the rest — also a kernel copy.
+ *  3. Provider stream, 256 KB buffer (pipe-friendly), header inline.
+ * Every stage logs method, size and progress, so a stall is visible in
+ * the log instead of a silent spinner.
  */
 private fun copyUriToCacheFast(
     uri: Uri,
@@ -571,6 +596,7 @@ private fun copyUriToCacheFast(
     onStdout: ((String) -> Unit)?,
     checkBootHeader: Boolean
 ): String? {
+    val startedAt = SystemClock.elapsedRealtime()
     onStdout?.invoke("Opening selected file… (provider: ${uri.authority ?: "file"})")
     destination.delete()
     val resolver = ksuApp.contentResolver
@@ -586,11 +612,17 @@ private fun copyUriToCacheFast(
         onStdout?.invoke("Boot image header OK. Copying…")
         return null
     }
+    fun tooLarge(bytes: Long): String? =
+        if (checkBootHeader && bytes > 512L * 1024 * 1024) {
+            destination.delete()
+            "Selected file is too large for a boot image. " +
+                "Select the stock boot.img or init_boot.img (usually under 128 MB)."
+        } else null
+
     return try {
         var copied = 0L
-        var total = -1L
         var lastLoggedMb = 0L
-        fun progress(done: Long) {
+        fun progress(done: Long, total: Long) {
             val mb = done / 1024 / 1024
             if (mb >= lastLoggedMb + 4) {
                 lastLoggedMb = mb
@@ -600,98 +632,98 @@ private fun copyUriToCacheFast(
                 )
             }
         }
-        // Single-pass stream copy: header checked inline on the first
-        // chunk, no rewind, no second open, 1 MB buffer.
+        // Kernel copy from a seekable input: header bytes first (checked
+        // inline), then transferTo in 16 MB chunks. No rewind.
+        fun channelCopy(input: java.io.FileInputStream, total: Long): String? {
+            tooLarge(total)?.let { return it }
+            java.io.FileOutputStream(destination).use { output ->
+                val inChannel = input.channel
+                val outChannel = output.channel
+                if (checkBootHeader) {
+                    val header = ByteArray(16)
+                    var read = 0
+                    while (read < header.size) {
+                        val n = input.read(header, read, header.size - read)
+                        if (n <= 0) break
+                        read += n
+                    }
+                    headerError(header, read)?.let { return it }
+                    output.write(header, 0, read)
+                    copied += read
+                }
+                var position = inChannel.position()
+                val end = if (total > 0) total else Long.MAX_VALUE
+                while (position < end) {
+                    val chunk = minOf(16L * 1024 * 1024, end - position)
+                    val sent = inChannel.transferTo(position, chunk, outChannel)
+                    if (sent <= 0) break
+                    position += sent
+                    copied += sent
+                    tooLarge(copied)?.let { return it }
+                    progress(copied, total)
+                }
+            }
+            return null
+        }
         fun streamCopy(): String? {
             val input = resolver.openInputStream(uri)
                 ?: return "The selected file could not be opened. Re-select it and try again."
+            onStdout?.invoke("Stream open. Reading…")
             input.use { source ->
-                destination.outputStream().buffered(1024 * 1024).use { output ->
-                    val buffer = ByteArray(1024 * 1024)
+                destination.outputStream().buffered(256 * 1024).use { output ->
+                    val buffer = ByteArray(256 * 1024)
                     var headerChecked = !checkBootHeader
+                    var firstChunk = true
                     while (true) {
                         val n = source.read(buffer)
                         if (n <= 0) break
+                        if (firstChunk) {
+                            onStdout?.invoke("First data received ($n bytes). Copying…")
+                            firstChunk = false
+                        }
                         if (!headerChecked) {
                             headerError(buffer, n)?.let { return it }
                             headerChecked = true
                         }
                         output.write(buffer, 0, n)
                         copied += n
-                        if (checkBootHeader && copied > 512L * 1024 * 1024) {
-                            destination.delete()
-                            return "Selected file is too large for a boot image. " +
-                                "Select the stock boot.img or init_boot.img (usually under 128 MB)."
-                        }
-                        progress(copied)
+                        tooLarge(copied)?.let { return it }
+                        progress(copied, -1)
                     }
                 }
             }
             return null
         }
-        // Hang-7 (Prime, 2026-12-31 13:11: patch sat 50s on the Downloads
-        // provider). Downloads/Media/ExternalStorage document providers
-        // hand back pipe-backed fds: fstat size is useless, channel
-        // position(0) rewind fails or blocks, and transferTo on a pipe
-        // stalls — the 45s cap fired with nothing copied. Those
-        // providers stream fine, so go stream-first for them and never
-        // touch the fd path.
-        val streamFirstProviders = setOf(
-            "com.android.providers.downloads.documents",
-            "com.android.providers.media.documents",
-            "com.android.externalstorage.documents"
-        )
-        if (uri.authority in streamFirstProviders) {
-            streamCopy()?.let { return it }
+
+        val direct = resolveDirectPath(uri)
+        if (direct != null) {
+            onStdout?.invoke(
+                "Direct read: ${direct.name} (${direct.length() / 1024 / 1024} MB)"
+            )
+            java.io.FileInputStream(direct).use { input ->
+                channelCopy(input, direct.length())?.let { return it }
+            }
         } else {
             val pfd = runCatching { resolver.openFileDescriptor(uri, "r") }.getOrNull()
+            var usedFd = false
             if (pfd != null) {
                 pfd.use { descriptor ->
-                    total = runCatching { Os.fstat(descriptor.fileDescriptor).st_size }.getOrDefault(-1L)
-                    if (total > 0) {
-                        onStdout?.invoke("Selected file: ${total / 1024 / 1024} MB")
-                    }
-                    if (checkBootHeader && total > 512L * 1024 * 1024) {
-                        return "Selected file is ${total / 1024 / 1024} MB — too large for a boot image. " +
-                            "Select the stock boot.img or init_boot.img (usually under 128 MB)."
-                    }
-                    java.io.FileInputStream(descriptor.fileDescriptor).use { input ->
-                        java.io.FileOutputStream(destination).buffered(1024 * 1024).use { output ->
-                            // No rewind, no transferTo: header bytes are
-                            // written first, then a plain buffered loop —
-                            // works on seekable and pipe fds alike.
-                            if (checkBootHeader) {
-                                val header = ByteArray(16)
-                                var read = 0
-                                while (read < header.size) {
-                                    val n = input.read(header, read, header.size - read)
-                                    if (n <= 0) break
-                                    read += n
-                                }
-                                headerError(header, read)?.let { return it }
-                                output.write(header, 0, read)
-                                copied += read
-                            }
-                            val buffer = ByteArray(1024 * 1024)
-                            while (true) {
-                                val n = input.read(buffer)
-                                if (n <= 0) break
-                                output.write(buffer, 0, n)
-                                copied += n
-                                if (checkBootHeader && copied > 512L * 1024 * 1024) {
-                                    destination.delete()
-                                    return "Selected file is too large for a boot image. " +
-                                        "Select the stock boot.img or init_boot.img (usually under 128 MB)."
-                                }
-                                progress(copied)
-                                if (total > 0 && copied >= total) break
-                            }
+                    val stat = runCatching { Os.fstat(descriptor.fileDescriptor) }.getOrNull()
+                    val size = stat?.st_size ?: -1L
+                    val regular = stat != null &&
+                        android.system.OsConstants.S_ISREG(stat.st_mode)
+                    if (regular && size > 0) {
+                        usedFd = true
+                        onStdout?.invoke("Selected file: ${size / 1024 / 1024} MB (fd copy)")
+                        java.io.FileInputStream(descriptor.fileDescriptor).use { input ->
+                            channelCopy(input, size)?.let { return it }
                         }
                     }
                 }
             }
-            if (copied <= 0L) {
-                onStdout?.invoke("Direct read unavailable — using stream copy…")
+            if (!usedFd || copied <= 0L) {
+                if (copied > 0L) destination.delete()
+                copied = 0L
                 streamCopy()?.let { return it }
             }
         }
@@ -699,6 +731,11 @@ private fun copyUriToCacheFast(
             destination.delete()
             "The selected file is empty."
         } else {
+            val seconds = (SystemClock.elapsedRealtime() - startedAt) / 1000.0
+            onStdout?.invoke(
+                "Copy done: ${destination.length() / 1024} KB in " +
+                    String.format(Locale.US, "%.1f", seconds) + "s"
+            )
             null
         }
     } catch (error: Exception) {
@@ -716,7 +753,7 @@ private fun copyUriToCacheFast(
 private fun copyUriToCacheTimed(
     uri: Uri,
     destination: File,
-    timeoutSeconds: Long = 45,
+    timeoutSeconds: Long = 30,
     onStdout: ((String) -> Unit)? = null,
     checkBootHeader: Boolean = false
 ): String? {
@@ -730,7 +767,7 @@ private fun copyUriToCacheTimed(
         worker.join(5_000)
         waited += 5
         if (worker.isAlive && waited < timeoutSeconds) {
-            onStdout?.invoke("Still reading selected file… ${waited}s")
+            onStdout?.invoke("Still reading selected file… ${waited}s (${temp.length() / 1024} KB copied)")
         }
     }
     return if (worker.isAlive) {
