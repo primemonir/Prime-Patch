@@ -150,8 +150,8 @@ fun PrimeHubScreen(navigator: DestinationsNavigator) {
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         PrimeTitle(
-            title = "Prime Hub",
-            subtitle = "Every root technology, live from this device. By Prime Monir.",
+            title = "KPM",
+            subtitle = "Kernel modules + every root technology, live. By Prime Monir.",
             modifier = Modifier.padding(top = 20.dp).primeAppear(0)
         )
 

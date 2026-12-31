@@ -72,7 +72,6 @@ import com.ramcosta.composedestinations.generated.NavGraphs
 import com.ramcosta.composedestinations.generated.destinations.DeviceScreenDestination
 import com.ramcosta.composedestinations.generated.destinations.InstallScreenDestination
 import com.ramcosta.composedestinations.generated.destinations.SecurityScreenDestination
-import com.ramcosta.composedestinations.generated.destinations.PrimeHubScreenDestination
 import com.rifsxd.ksunext.ui.prime.PrimeHeroCard
 import com.rifsxd.ksunext.ui.prime.PrimeQuickActionsHome
 import com.rifsxd.ksunext.ui.prime.PrimeTitle
@@ -223,8 +222,7 @@ fun HomeScreen(navigator: DestinationsNavigator) {
                 onPatch = { navigator.navigate(InstallScreenDestination) },
                 onSecurity = { navigator.navigate(SecurityScreenDestination) },
                 onDevice = { navigator.navigate(DeviceScreenDestination) },
-                onCustomize = { navigator.navigate(CustomizationScreenDestination) },
-                onPrimeHub = { navigator.navigate(PrimeHubScreenDestination) }
+                onCustomize = { navigator.navigate(CustomizationScreenDestination) }
             )
 
             // No second status card here: ROOT STATUS hero above is the

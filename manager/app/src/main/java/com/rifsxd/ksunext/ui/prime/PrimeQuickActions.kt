@@ -24,7 +24,6 @@ import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Security
-import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -52,16 +51,14 @@ fun PrimeQuickActionsHome(
     onPatch: () -> Unit,
     onSecurity: () -> Unit,
     onDevice: () -> Unit,
-    onCustomize: () -> Unit,
-    onPrimeHub: () -> Unit = {}
+    onCustomize: () -> Unit
 ) {
     PrimeQuickActions(
         actions = listOf(
             PrimeAction("Security", "Security Center", Icons.Filled.Security, onSecurity),
             PrimeAction("Patch", "Install or update root", Icons.Filled.AutoFixHigh, onPatch),
             PrimeAction("Device", "Hardware and build info", Icons.Filled.PhoneAndroid, onDevice),
-            PrimeAction("Style", "Theme and looks", Icons.Filled.Palette, onCustomize),
-            PrimeAction("Prime Hub", "KPM + every root tech", Icons.Filled.Hub, onPrimeHub)
+            PrimeAction("Style", "Theme and looks", Icons.Filled.Palette, onCustomize)
         )
     )
 }

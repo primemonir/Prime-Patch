@@ -128,7 +128,7 @@ const val PRIME_UPDATE_API_URL =
 
 /**
  * Serial APK names (PrimePatchV100-8.apk) map to versionCode:
- * serial -1 = 120008 … -6 = 120013, -7 = 120014, -8 = 120015.
+ * serial -1 = 120008 … -6 = 120013, -7 = 120014, -8 = 120015, -9 = 120016.
  */
 private fun primeSerialVersionCode(fileName: String): Int? =
     Regex("""PrimePatchV100-(\d+)\.apk$""", RegexOption.IGNORE_CASE)
