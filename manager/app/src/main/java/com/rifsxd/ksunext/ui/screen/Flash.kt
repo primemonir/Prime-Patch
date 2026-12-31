@@ -230,7 +230,15 @@ fun FlashScreen(
                     onStdout = { output.trySend(false to it) },
                     onStderr = { output.trySend(true to it) }
                 )
-            } catch (error: Exception) {
+            } catch (error: Throwable) {
+                // Throwable, not just Exception: an Error here used to
+                // kill the operation silently — log froze after the
+                // last stage line and only the UI timer kept printing
+                // (Prime, 2026-12-31, build 120017).
+                output.trySend(
+                    true to "Operation failed: ${error.javaClass.simpleName}: " +
+                        (error.message ?: "no detail")
+                )
                 FlashResult(1, error.message ?: "The operation failed unexpectedly.", false)
             } finally {
                 output.close()
