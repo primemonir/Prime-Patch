@@ -544,73 +544,41 @@ private fun copyUriToCache(uri: Uri, destination: File): String? =
     copyUriToCacheTimed(uri, destination, onStdout = null, checkBootHeader = false)
 
 /**
- * Selected-file copy — hang-9 rewrite (Prime, 2026-12-31: -9 still sat
- * 26s+ on the Downloads provider with no stage log after "Opening").
+ * Selected-file copy — hang-10 rewrite (Prime, 2026-12-31: build
+ * 120017 sat 21s after "Reading selected image…" with NO stage log
+ * at all — neither the worker's "Opening selected file…" nor the
+ * watchdog heartbeat ever reached the screen).
  *
- * Audit finding: upstream KernelSU Next patches the same file on the
- * same phone in seconds with a plain contentResolver stream copy.
- * Every Prime Patch build that hung added provider IPC *before* the
- * stream (MediaStore DATA query for "msf:" ids, openFileDescriptor
- * fstat) — none of which upstream does. So -10 goes back to the
- * upstream order and adds only observation + a stall watchdog:
- *  1. raw:/primary: document ids resolve to a real path by pure
- *     string parsing (no IPC) — direct kernel copy when readable.
- *  2. Otherwise the upstream stream copy, 256 KB buffer, header
- *     checked inline, progress logged.
- *  3. A watchdog closes the stream if no byte moves for 12s, so a
- *     wedged provider fails fast with guidance instead of spinning.
- * No MediaStore query, no openFileDescriptor anywhere in this path.
+ * Audit finding: that silence means the copy machinery itself died
+ * or never ran, not that the provider was slow — the first log line
+ * is emitted before any provider IPC. The extra worker Thread +
+ * watchdog class added in hang-9 is the only thing between
+ * "Reading selected image…" and that first line, and an Error
+ * there (not Exception) was caught nowhere: the operation coroutine
+ * died silently and only the UI timer kept printing.
+ *
+ * -11 removes the machinery entirely and copies inline on the
+ * caller's IO thread, exactly like upstream KernelSU Next:
+ *  1. Stage log first, before anything can block.
+ *  2. raw:/primary: ids resolve by pure string parsing — direct
+ *     file read when readable, no provider IPC.
+ *  3. Otherwise plain contentResolver stream copy, 256 KB buffer,
+ *     boot header checked inline, progress logged every 4 MB.
+ *  4. Throwable (not just Exception) is caught and returned as a
+ *     named error — silent death is no longer possible.
  */
-private class CopyProgress {
-    @Volatile var stage: String = "starting"
-    @Volatile var copied: Long = 0
-    @Volatile var lastProgressAt: Long = SystemClock.elapsedRealtime()
-    @Volatile var openStream: java.io.InputStream? = null
-    @Volatile var stalled: Boolean = false
-}
-
-private fun directPathFor(uri: Uri): File? = runCatching {
-    if (uri.scheme == "file") {
-        return@runCatching uri.path?.let { File(it) }
-            ?.takeIf { it.canRead() && it.length() > 0 }
-    }
-    if (!DocumentsContract.isDocumentUri(ksuApp, uri)) return@runCatching null
-    val id = DocumentsContract.getDocumentId(uri)
-    val file = when {
-        id.startsWith("raw:") -> File(id.removePrefix("raw:"))
-        id.startsWith("primary:") ->
-            File(Environment.getExternalStorageDirectory(), id.removePrefix("primary:"))
-        else -> null
-    }
-    file?.takeIf { it.canRead() && it.length() > 0 }
-}.getOrNull()
-
-private fun documentIdKind(uri: Uri): String = runCatching {
-    if (uri.scheme == "file") return@runCatching "file"
-    if (!DocumentsContract.isDocumentUri(ksuApp, uri)) return@runCatching "content"
-    val id = DocumentsContract.getDocumentId(uri)
-    when {
-        id.startsWith("raw:") -> "raw"
-        id.startsWith("primary:") -> "primary"
-        id.startsWith("msf:") -> "msf"
-        id.all { it.isDigit() } -> "numeric"
-        else -> "other"
-    }
-}.getOrDefault("unknown")
-
-private fun copyUriToCacheFast(
+private fun copyUriToCacheTimed(
     uri: Uri,
     destination: File,
-    onStdout: ((String) -> Unit)?,
-    checkBootHeader: Boolean,
-    progress: CopyProgress
+    timeoutSeconds: Long = 90,
+    onStdout: ((String) -> Unit)? = null,
+    checkBootHeader: Boolean = false
 ): String? {
     val startedAt = SystemClock.elapsedRealtime()
     onStdout?.invoke(
         "Opening selected file… (provider: ${uri.authority ?: "file"}, " +
             "id: ${documentIdKind(uri)})"
     )
-    destination.delete()
     val knownMagic = listOf("ANDROID!", "VNDRBOOT", "BOOTLDR!", "DHTB", "BLOB", "KRNL")
     fun headerError(head: ByteArray, read: Int): String? {
         if (!checkBootHeader) return null
@@ -623,97 +591,41 @@ private fun copyUriToCacheFast(
         onStdout?.invoke("Boot image header OK. Copying…")
         return null
     }
-    fun tooLarge(bytes: Long): String? =
-        if (checkBootHeader && bytes > 512L * 1024 * 1024) {
-            destination.delete()
-            "Selected file is too large for a boot image. " +
-                "Select the stock boot.img or init_boot.img (usually under 128 MB)."
-        } else null
-
-    var lastLoggedMb = 0L
-    fun noteProgress(done: Long, total: Long) {
-        progress.copied = done
-        progress.lastProgressAt = SystemClock.elapsedRealtime()
-        val mb = done / 1024 / 1024
-        if (mb >= lastLoggedMb + 4) {
-            lastLoggedMb = mb
-            onStdout?.invoke(
-                "Copying… $mb MB" +
-                    if (total > 0) " / ${total / 1024 / 1024} MB" else ""
-            )
-        }
-    }
-
     return try {
+        destination.delete()
         val direct = directPathFor(uri)
-        if (direct != null) {
-            progress.stage = "direct read"
-            onStdout?.invoke(
-                "Direct read: ${direct.name} (${direct.length() / 1024 / 1024} MB)"
-            )
-            val total = direct.length()
-            tooLarge(total)?.let { return it }
-            java.io.FileInputStream(direct).use { input ->
-                progress.openStream = input
-                java.io.FileOutputStream(destination).use { output ->
-                    val inChannel = input.channel
-                    val outChannel = output.channel
-                    var copied = 0L
-                    if (checkBootHeader) {
-                        val header = ByteArray(16)
-                        var read = 0
-                        while (read < header.size) {
-                            val n = input.read(header, read, header.size - read)
-                            if (n <= 0) break
-                            read += n
-                        }
-                        headerError(header, read)?.let { return it }
-                        output.write(header, 0, read)
-                        copied += read
-                        noteProgress(copied, total)
-                    }
-                    var position = inChannel.position()
-                    while (position < total) {
-                        val chunk = minOf(16L * 1024 * 1024, total - position)
-                        val sent = inChannel.transferTo(position, chunk, outChannel)
-                        if (sent <= 0) break
-                        position += sent
-                        copied += sent
-                        tooLarge(copied)?.let { return it }
-                        noteProgress(copied, total)
-                    }
-                }
-            }
+        val input: java.io.InputStream = if (direct != null) {
+            onStdout?.invoke("Direct read: ${direct.name} (${direct.length() / 1024 / 1024} MB)")
+            java.io.FileInputStream(direct)
         } else {
-            // Upstream order: stream first, no provider IPC before it.
-            progress.stage = "opening stream"
-            val input = ksuApp.contentResolver.openInputStream(uri)
+            onStdout?.invoke("Opening stream…")
+            ksuApp.contentResolver.openInputStream(uri)
                 ?: return "The selected file could not be opened. Re-select it and try again."
-            progress.openStream = input
-            progress.stage = "stream copy"
-            progress.lastProgressAt = SystemClock.elapsedRealtime()
-            onStdout?.invoke("Stream open. Reading…")
-            input.use { source ->
-                destination.outputStream().buffered(256 * 1024).use { output ->
-                    val buffer = ByteArray(256 * 1024)
-                    var copied = 0L
-                    var headerChecked = !checkBootHeader
-                    var firstChunk = true
-                    while (true) {
-                        val n = source.read(buffer)
-                        if (n <= 0) break
-                        if (firstChunk) {
-                            onStdout?.invoke("First data received ($n bytes). Copying…")
-                            firstChunk = false
-                        }
-                        if (!headerChecked) {
-                            headerError(buffer, n)?.let { return it }
-                            headerChecked = true
-                        }
-                        output.write(buffer, 0, n)
-                        copied += n
-                        tooLarge(copied)?.let { return it }
-                        noteProgress(copied, -1)
+        }
+        onStdout?.invoke("Stream open. Reading…")
+        var copied = 0L
+        var lastLoggedMb = 0L
+        input.use { source ->
+            destination.outputStream().buffered(256 * 1024).use { output ->
+                val buffer = ByteArray(256 * 1024)
+                var headerChecked = !checkBootHeader
+                while (true) {
+                    val n = source.read(buffer)
+                    if (n <= 0) break
+                    if (!headerChecked) {
+                        headerError(buffer, n)?.let { return it }
+                        headerChecked = true
+                    }
+                    output.write(buffer, 0, n)
+                    copied += n
+                    if (checkBootHeader && copied > 512L * 1024 * 1024) {
+                        return "Selected file is too large for a boot image. " +
+                            "Select the stock boot.img or init_boot.img (usually under 128 MB)."
+                    }
+                    val mb = copied / 1024 / 1024
+                    if (mb >= lastLoggedMb + 4) {
+                        lastLoggedMb = mb
+                        onStdout?.invoke("Copying… $mb MB")
                     }
                 }
             }
@@ -729,84 +641,12 @@ private fun copyUriToCacheFast(
             )
             null
         }
-    } catch (error: Exception) {
+    } catch (error: Throwable) {
         destination.delete()
-        if (progress.stalled) {
-            "Reading the selected file stalled (${progress.stage}, " +
-                "${progress.copied / 1024} KB copied). The Downloads provider " +
-                "is not responding. Move the image to Internal storage root " +
-                "with the Files app and select it from there, or grant " +
-                "Prime Patch all-files access in Settings."
-        } else {
-            "Unable to read the selected file: ${error.message ?: error.javaClass.simpleName}"
-        }
-    }
-}
-
-/**
- * Copy with a stall watchdog: a provider that stops answering must
- * fail fast with the stage named, never spin silently. The copy runs
- * into a unique temp file; an abandoned worker can never corrupt or
- * race the next attempt's destination.
- */
-private fun copyUriToCacheTimed(
-    uri: Uri,
-    destination: File,
-    timeoutSeconds: Long = 90,
-    onStdout: ((String) -> Unit)? = null,
-    checkBootHeader: Boolean = false
-): String? {
-    val temp = File(destination.parentFile, destination.name + ".tmp-" + SystemClock.elapsedRealtime())
-    val progress = CopyProgress()
-    var error: String? = "Copy did not finish."
-    val worker = Thread {
-        error = copyUriToCacheFast(uri, temp, onStdout, checkBootHeader, progress)
-    }
-    worker.isDaemon = true
-    worker.start()
-    val startedAt = SystemClock.elapsedRealtime()
-    var lastHeartbeatAt = startedAt
-    while (worker.isAlive) {
-        worker.join(1_000)
-        if (!worker.isAlive) break
-        val now = SystemClock.elapsedRealtime()
-        val elapsedSeconds = (now - startedAt) / 1000
-        val stallSeconds = (now - progress.lastProgressAt) / 1000
-        if (stallSeconds >= 12 && !progress.stalled) {
-            progress.stalled = true
-            onStdout?.invoke(
-                "No data for ${stallSeconds}s (${progress.stage}). " +
-                    "Closing the stalled stream…"
-            )
-            runCatching { progress.openStream?.close() }
-        }
-        if (now - lastHeartbeatAt >= 5_000) {
-            lastHeartbeatAt = now
-            onStdout?.invoke(
-                "Still reading selected file… ${elapsedSeconds}s " +
-                    "(${progress.stage}, ${progress.copied / 1024} KB copied)"
-            )
-        }
-        if (elapsedSeconds >= timeoutSeconds) {
-            progress.stalled = true
-            runCatching { progress.openStream?.close() }
-            return "Reading the selected file timed out after ${timeoutSeconds}s " +
-                "(${progress.stage}, ${progress.copied / 1024} KB copied). " +
-                "Move the image to Internal storage root with the Files app " +
-                "and select it from there."
-        }
-    }
-    return if (error != null) {
-        temp.delete()
-        error
-    } else {
-        destination.delete()
-        if (temp.renameTo(destination)) null
-        else {
-            temp.copyTo(destination, overwrite = true)
-            temp.delete()
-            null
-        }
+        "Unable to read the selected file: " +
+            "${error.javaClass.simpleName}: ${error.message ?: "no detail"}. " +
+            "Move the image to Internal storage root with the Files app " +
+            "and select it from there."
     }
 }
 
