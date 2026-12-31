@@ -13,6 +13,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.semantics.Role
@@ -39,6 +41,7 @@ import androidx.compose.ui.platform.LocalContext
 import com.rifsxd.ksunext.ui.LocalNavBarEnabled
 import com.rifsxd.ksunext.ui.LocalScrollState
 import com.rifsxd.ksunext.ui.rememberScrollConnection
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.LineHeightStyle
@@ -71,6 +74,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+
+// Prime Patch brand — Settings is Prime's own design, not the upstream
+// KernelSU Next plain preferences list (Prime, 2026-12-30 12:10).
+private val SettingsBrandGreen = Color(0xFF22C55E)
+private val SettingsBrandBlack = Color(0xFF0B0F0C)
 
 /**
  * @author weishu
@@ -191,7 +199,36 @@ fun SettingScreen(navigator: DestinationsNavigator) {
                 .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            PrimeTitle(title = "Preferences", subtitle = "Make Prime Patch yours")
+            // Prime Patch brand hero
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(SettingsBrandBlack)
+                    .padding(horizontal = 18.dp, vertical = 16.dp)
+            ) {
+                Image(
+                    painter = painterResource(R.drawable.prime_patch_logo),
+                    contentDescription = null,
+                    modifier = Modifier.size(44.dp).clip(CircleShape)
+                )
+                Spacer(Modifier.width(14.dp))
+                Column {
+                    Text(
+                        text = "Preferences",
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Black
+                    )
+                    Text(
+                        text = "Make Prime Patch yours",
+                        color = SettingsBrandGreen,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
 
             if (ksuVersion != null) {
                 PrimeSectionHeader("Kernel features")
@@ -257,7 +294,12 @@ private fun KernelFeaturesCard(
     val selinuxHideSupported = selinuxHideStatus == "supported"
     val avcSpoofSupported = avcSpoofStatus == "supported"
 
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, SettingsBrandGreen.copy(alpha = 0.35f), RoundedCornerShape(20.dp)),
+        shape = RoundedCornerShape(20.dp)
+    ) {
         Column(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -615,7 +657,12 @@ private fun SecurityCard(
         }
     }
 
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, SettingsBrandGreen.copy(alpha = 0.35f), RoundedCornerShape(20.dp)),
+        shape = RoundedCornerShape(20.dp)
+    ) {
         Column(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -833,7 +880,12 @@ private fun AppSettingsCard(
     context: Context,
     isUnrooted: Boolean
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, SettingsBrandGreen.copy(alpha = 0.35f), RoundedCornerShape(20.dp)),
+        shape = RoundedCornerShape(20.dp)
+    ) {
         Column(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)

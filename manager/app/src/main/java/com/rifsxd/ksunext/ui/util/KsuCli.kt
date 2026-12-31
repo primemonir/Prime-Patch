@@ -6,7 +6,10 @@ import android.content.ContentResolver
 import android.content.Context
 import android.database.Cursor
 import android.net.Uri
+import android.content.ContentValues
+import android.os.Build
 import android.os.Environment
+import android.provider.MediaStore
 import android.os.Parcelable
 import android.os.SystemClock
 import android.provider.OpenableColumns
@@ -27,6 +30,7 @@ import org.json.JSONArray
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
 
 /**
@@ -279,27 +283,179 @@ private fun flashWithIO_ak3(
     }
 }
 
+/**
+ * Root-shell work with a hard timeout. Before this, a shell that never
+ * answered (su prompt waiting for approval, ksud not recognised as manager)
+ * left the Flash screen spinning forever with an empty log
+ * (Prime, 2026-12-30). Now the shell is closed on timeout and the user
+ * sees a clear error instead of an endless spinner.
+ */
 private fun flashWithIO(
     cmd: String,
     onStdout: (String) -> Unit,
-    onStderr: (String) -> Unit
-): Shell.Result {
-
+    onStderr: (String) -> Unit,
+    timeoutSeconds: Long = 300
+): FlashResult {
     val stdoutCallback: CallbackList<String?> = object : CallbackList<String?>() {
         override fun onAddElement(s: String?) {
             onStdout(s ?: "")
         }
     }
-
     val stderrCallback: CallbackList<String?> = object : CallbackList<String?>() {
         override fun onAddElement(s: String?) {
             onStderr(s ?: "")
         }
     }
 
-    return withNewRootShell {
-        newJob().add(cmd).to(stdoutCallback, stderrCallback).exec()
+    onStdout("Starting root shell…")
+    // Shell creation itself can block forever waiting for a su approval
+    // that never comes (Prime Patch is not the recognised manager yet).
+    // It must run inside the timed worker, not before it — otherwise the
+    // timeout never applies and the screen spins on "Starting…" forever
+    // (Prime, 2026-12-30 01:38).
+    var shell: Shell? = null
+    var result: Shell.Result? = null
+    var failure: Exception? = null
+    val worker = Thread {
+        try {
+            val created = createRootShell()
+            shell = created
+            onStdout(if (created.isRoot) "Root shell ready." else "Shell ready (no root).")
+            result = created.newJob().add(cmd).to(stdoutCallback, stderrCallback).exec()
+        } catch (error: Exception) {
+            failure = error
+        }
     }
+    worker.isDaemon = true
+    worker.start()
+    worker.join(TimeUnit.SECONDS.toMillis(timeoutSeconds))
+    if (worker.isAlive) {
+        runCatching { shell?.close() }
+        val msg = "Timed out after ${timeoutSeconds}s. The operation did not finish. " +
+            "If a root permission popup appeared, allow it and try again. " +
+            "If no popup appeared, this app is not the recognised root manager yet — " +
+            "use Select file patch instead."
+        onStderr(msg)
+        return FlashResult(1, msg, false)
+    }
+    runCatching { shell?.close() }
+    failure?.let {
+        val msg = it.message ?: it.javaClass.simpleName
+        onStderr(msg)
+        return FlashResult(1, msg, false)
+    }
+    val r = result ?: return FlashResult(1, "No result from shell.", false)
+    return FlashResult(r)
+}
+
+/**
+ * Run ksud directly as the app process (no root shell). Patching a selected
+ * boot image file does not need root; going through a root shell made the
+ * patch hang forever on phones where Prime Patch is not the recognised
+ * manager yet (su approval never arrives). Streams output line by line and
+ * kills the process on timeout, so the screen always ends with a result.
+ */
+private fun runKsudDirect(
+    args: List<String>,
+    onStdout: (String) -> Unit,
+    onStderr: (String) -> Unit,
+    timeoutSeconds: Long = 60
+): FlashResult {
+    val ksud = File(getKsuDaemonPath())
+    onStdout("Patch engine: ${ksud.absolutePath} (${ksud.length() / 1024} KB, executable=${ksud.canExecute()})")
+    onStdout("Command: ${args.joinToString(" ")}")
+    val command = listOf(getKsuDaemonPath()) + args
+    val process = try {
+        ProcessBuilder(command)
+            .redirectErrorStream(false)
+            .start()
+    } catch (error: Exception) {
+        val msg = "Patch engine could not start: ${error.message ?: error.javaClass.simpleName}"
+        onStderr(msg)
+        return FlashResult(1, msg, false)
+    }
+    val outThread = Thread {
+        runCatching {
+            process.inputStream.bufferedReader().forEachLine { onStdout(it) }
+        }
+    }
+    val errThread = Thread {
+        runCatching {
+            process.errorStream.bufferedReader().forEachLine { onStderr(it) }
+        }
+    }
+    outThread.isDaemon = true
+    errThread.isDaemon = true
+    outThread.start()
+    errThread.start()
+    runCatching { process.outputStream.close() }
+    // Heartbeat so the log never sits silent: if the engine stalls, the
+    // user sees it is still running and for how long, then the timeout
+    // ends it with a clear error instead of an endless spinner.
+    var waited = 0L
+    var finished = false
+    while (!finished && waited < timeoutSeconds) {
+        finished = process.waitFor(5, TimeUnit.SECONDS)
+        if (!finished) {
+            waited += 5
+            onStdout("Still patching… ${waited}s")
+        }
+    }
+    if (!finished) {
+        process.destroyForcibly()
+        val msg = "Patch timed out after ${timeoutSeconds}s and was stopped. " +
+            "Check the selected image and try again."
+        onStderr(msg)
+        return FlashResult(1, msg, false)
+    }
+    outThread.join(2000)
+    errThread.join(2000)
+    val code = process.exitValue()
+    return FlashResult(code, if (code == 0) "" else "Patch engine exited with code $code.", false)
+}
+
+/** Copy a patched image into the public Downloads folder (no root needed). */
+private fun publishToDownloads(file: File, onStdout: (String) -> Unit): String? {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        return runCatching {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, file.name)
+                put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            }
+            val uri = ksuApp.contentResolver.insert(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
+            ) ?: return@runCatching null
+            ksuApp.contentResolver.openOutputStream(uri)?.use { out ->
+                file.inputStream().use { it.copyTo(out) }
+            } ?: return@runCatching null
+            onStdout("Saved to Downloads/${file.name}")
+            "Downloads/${file.name}"
+        }.getOrNull()
+    }
+    @Suppress("DEPRECATION")
+    val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+    return runCatching {
+        val dest = File(dir, file.name)
+        file.copyTo(dest, overwrite = true)
+        onStdout("Saved to ${dest.absolutePath}")
+        dest.absolutePath
+    }.getOrNull()
+}
+
+/** Reject a random/wrong file immediately instead of spinning on it. */
+private fun validateBootImage(file: File): String? {
+    if (file.length() < 4096) return "Selected file is too small to be a boot image."
+    val header = ByteArray(16)
+    val read = runCatching {
+        file.inputStream().use { it.read(header) }
+    }.getOrDefault(0)
+    if (read < 8) return "Selected file could not be read."
+    val magic = String(header, 0, 8, Charsets.US_ASCII)
+    val known = listOf("ANDROID!", "VNDRBOOT", "BOOTLDR!", "DHTB", "BLOB", "KRNL")
+    return if (known.any { magic.startsWith(it) }) null
+    else "Selected file is not a boot/init_boot image (bad header). " +
+        "Select the stock boot.img or init_boot.img for this device."
 }
 
 fun flashModule(
@@ -317,8 +473,8 @@ fun flashModule(
         val cmd = "module install ${shellQuote(file.absolutePath)}"
         val result = flashWithIO("${getKsuDaemonPath()} $cmd", onStdout, onStderr)
         Log.i("KernelSU", "install module exit code: ${result.code}")
-        val showReboot = result.isSuccess && moduleNeedsReboot(file)
-        FlashResult(result, showReboot)
+        val showReboot = result.code == 0 && moduleNeedsReboot(file)
+        FlashResult(result.code, result.err, showReboot)
     } finally {
         file.delete()
     }
@@ -373,14 +529,14 @@ fun restoreBoot(
     onStdout: (String) -> Unit, onStderr: (String) -> Unit
 ): FlashResult {
     val result = flashWithIO("${getKsuDaemonPath()} boot-restore -f", onStdout, onStderr)
-    return FlashResult(result)
+    return FlashResult(result.code, result.err, result.code == 0)
 }
 
 fun uninstallPermanently(
     onStdout: (String) -> Unit, onStderr: (String) -> Unit
 ): FlashResult {
     val result = flashWithIO("${getKsuDaemonPath()} uninstall --package-name ${BuildConfig.APPLICATION_ID}", onStdout, onStderr)
-    return FlashResult(result)
+    return FlashResult(result.code, result.err, result.code == 0)
 }
 
 @Parcelize
@@ -390,13 +546,130 @@ sealed class LkmSelection : Parcelable {
     data object KmiNone : LkmSelection()
 }
 
-private fun copyUriToCache(uri: Uri, destination: File): String? {
+private fun copyUriToCache(uri: Uri, destination: File): String? =
+    copyUriToCacheFast(uri, destination, null, checkBootHeader = false)
+
+/**
+ * Selected-file copy — hang-6 rewrite (Prime, 2026-12-30 21:20: screen sat
+ * on "Opening selected file…" 14s+, no heartbeat, no error).
+ *
+ * Root cause of the repeated hangs: the old path made THREE separate
+ * provider calls before copying a byte — resolver.query() for name/size,
+ * openInputStream() for the header check, then openFileDescriptor() for
+ * the copy. Each call is a binder round-trip into whatever app supplied
+ * the file; a slow/dead provider stalls every one of them, and the
+ * cosmetic query bought nothing. Upstream KernelSU Next feels instant
+ * because it opens the file once and copies.
+ *
+ * This path opens the file exactly ONCE (openFileDescriptor), reads the
+ * size from fstat and the boot header from the same fd, then copies in
+ * 8 MB channel chunks with progress. No query, no second open.
+ */
+private fun copyUriToCacheFast(
+    uri: Uri,
+    destination: File,
+    onStdout: ((String) -> Unit)?,
+    checkBootHeader: Boolean
+): String? {
+    onStdout?.invoke("Opening selected file… (provider: ${uri.authority ?: "file"})")
     destination.delete()
+    val resolver = ksuApp.contentResolver
     return try {
-        val input = ksuApp.contentResolver.openInputStream(uri)
-            ?: return "The selected file could not be opened. Re-select it and try again."
-        input.use { source ->
-            destination.outputStream().use { output -> source.copyTo(output) }
+        var copied = 0L
+        var total = -1L
+        var lastLoggedMb = 0L
+        fun progress(done: Long) {
+            val mb = done / 1024 / 1024
+            if (mb >= lastLoggedMb + 4) {
+                lastLoggedMb = mb
+                onStdout?.invoke(
+                    "Copying… $mb MB" +
+                        if (total > 0) " / ${total / 1024 / 1024} MB" else ""
+                )
+            }
+        }
+        val pfd = runCatching { resolver.openFileDescriptor(uri, "r") }.getOrNull()
+        if (pfd != null) {
+            pfd.use { descriptor ->
+                total = runCatching { Os.fstat(descriptor.fileDescriptor).st_size }.getOrDefault(-1L)
+                if (total > 0) {
+                    onStdout?.invoke("Selected file: ${total / 1024 / 1024} MB")
+                }
+                if (checkBootHeader && total > 512L * 1024 * 1024) {
+                    return "Selected file is ${total / 1024 / 1024} MB — too large for a boot image. " +
+                        "Select the stock boot.img or init_boot.img (usually under 128 MB)."
+                }
+                java.io.FileInputStream(descriptor.fileDescriptor).use { input ->
+                    if (checkBootHeader) {
+                        val header = ByteArray(16)
+                        var read = 0
+                        while (read < header.size) {
+                            val n = input.read(header, read, header.size - read)
+                            if (n <= 0) break
+                            read += n
+                        }
+                        if (read < 8) return "The selected file could not be opened. Re-select it and try again."
+                        val magic = String(header, 0, 8, Charsets.US_ASCII)
+                        val known = listOf("ANDROID!", "VNDRBOOT", "BOOTLDR!", "DHTB", "BLOB", "KRNL")
+                        if (known.none { magic.startsWith(it) }) {
+                            return "Selected file is not a boot/init_boot image (bad header). " +
+                                "Select the stock boot.img or init_boot.img for this device."
+                        }
+                        onStdout?.invoke("Boot image header OK. Copying…")
+                        // Rewind the same fd; no second provider open.
+                        runCatching { input.channel.position(0) }
+                            .getOrElse { return "The selected file could not be re-read. Copy it to Download and select it from there." }
+                    }
+                    java.io.FileOutputStream(destination).use { output ->
+                        val inChannel = input.channel
+                        val outChannel = output.channel
+                        var position = 0L
+                        while (true) {
+                            val moved = inChannel.transferTo(position, 8L * 1024 * 1024, outChannel)
+                            if (moved <= 0) break
+                            position += moved
+                            copied = position
+                            progress(copied)
+                            if (total > 0 && position >= total) break
+                        }
+                    }
+                }
+            }
+        }
+        if (copied <= 0L) {
+            // Provider gave no usable fd: single stream copy, 1 MB buffer.
+            onStdout?.invoke("Direct read unavailable — using stream copy…")
+            val input = resolver.openInputStream(uri)
+                ?: return "The selected file could not be opened. Re-select it and try again."
+            input.use { source ->
+                destination.outputStream().buffered(1024 * 1024).use { output ->
+                    val buffer = ByteArray(1024 * 1024)
+                    var headerChecked = !checkBootHeader
+                    while (true) {
+                        val n = source.read(buffer)
+                        if (n <= 0) break
+                        if (!headerChecked) {
+                            if (n < 8) return "The selected file could not be opened. Re-select it and try again."
+                            val magic = String(buffer, 0, 8, Charsets.US_ASCII)
+                            val known = listOf("ANDROID!", "VNDRBOOT", "BOOTLDR!", "DHTB", "BLOB", "KRNL")
+                            if (known.none { magic.startsWith(it) }) {
+                                return "Selected file is not a boot/init_boot image (bad header). " +
+                                    "Select the stock boot.img or init_boot.img for this device."
+                            }
+                            headerChecked = true
+                            onStdout?.invoke("Boot image header OK. Copying…")
+                        }
+                        output.write(buffer, 0, n)
+                        copied += n
+                        if (checkBootHeader && copied > 512L * 1024 * 1024) {
+                            destination.delete()
+                            return "Selected file is too large for a boot image. " +
+                                "Select the stock boot.img or init_boot.img (usually under 128 MB)."
+                        }
+                        progress(copied)
+                    }
+                }
+            }
         }
         if (destination.length() <= 0L) {
             destination.delete()
@@ -407,6 +680,50 @@ private fun copyUriToCache(uri: Uri, destination: File): String? {
     } catch (error: Exception) {
         destination.delete()
         "Unable to read the selected file: ${error.message ?: error.javaClass.simpleName}"
+    }
+}
+
+/**
+ * Copy with a hard cap: a content provider that never answers must not
+ * leave the Flash screen spinning forever. The copy runs into a unique
+ * temp file; on timeout the abandoned worker can never corrupt or race
+ * the next attempt's destination.
+ */
+private fun copyUriToCacheTimed(
+    uri: Uri,
+    destination: File,
+    timeoutSeconds: Long = 45,
+    onStdout: ((String) -> Unit)? = null,
+    checkBootHeader: Boolean = false
+): String? {
+    val temp = File(destination.parentFile, destination.name + ".tmp-" + SystemClock.elapsedRealtime())
+    var error: String? = "Copy did not finish."
+    val worker = Thread { error = copyUriToCacheFast(uri, temp, onStdout, checkBootHeader) }
+    worker.isDaemon = true
+    worker.start()
+    var waited = 0L
+    while (worker.isAlive && waited < timeoutSeconds) {
+        worker.join(5_000)
+        waited += 5
+        if (worker.isAlive && waited < timeoutSeconds) {
+            onStdout?.invoke("Still reading selected file… ${waited}s")
+        }
+    }
+    return if (worker.isAlive) {
+        "Reading the selected file timed out after ${timeoutSeconds}s. " +
+            "The app that supplied the file is not responding. " +
+            "Copy the image to Download first, then select it from there."
+    } else if (error != null) {
+        temp.delete()
+        error
+    } else {
+        destination.delete()
+        if (temp.renameTo(destination)) null
+        else {
+            temp.copyTo(destination, overwrite = true)
+            temp.delete()
+            null
+        }
     }
 }
 
@@ -423,71 +740,110 @@ fun installBoot(
         return FlashResult(1, "Invalid KMI value", false)
     }
 
+    onStdout(
+        when {
+            bootUri != null && !ota -> "Preparing… (select file patch, no root needed)"
+            ota -> "Preparing… (install to inactive slot)"
+            else -> "Preparing… (direct install)"
+        }
+    )
     val bootFile = bootUri?.let { uri ->
         val file = File(ksuApp.cacheDir, "boot.img")
-        val error = copyUriToCache(uri, file)
-        if (error != null) return FlashResult(1, error, false)
+        onStdout("Reading selected image…")
+        val error = copyUriToCacheTimed(uri, file, onStdout = onStdout, checkBootHeader = true)
+        if (error != null) {
+            onStderr(error)
+            return FlashResult(1, error, false)
+        }
+        onStdout("Selected image copied (${file.length() / 1024} KB). Checking header…")
+        val invalid = validateBootImage(file)
+        if (invalid != null) {
+            file.delete()
+            onStderr(invalid)
+            return FlashResult(1, invalid, false)
+        }
+        onStdout("Boot image header OK.")
         file
     }
 
-    var cmd = "boot-patch"
-
-    cmd += if (bootFile == null) {
-        // no boot.img, use -f to force install
-        " -f"
-    } else {
-        " -b ${shellQuote(bootFile.absolutePath)}"
-    }
-
-    if (allowShell) {
-        cmd += " --allow-shell"
-    }
-
-    if (enableAdb) {
-        cmd += " --enable-adbd"
-    }
-
-    if (ota) {
-        cmd += " -u"
-    }
-
     var lkmFile: File? = null
-    when (lkm) {
+    val lkmArg: List<String> = when (lkm) {
         is LkmSelection.LkmUri -> {
             val file = File(ksuApp.cacheDir, "kernelsu-tmp-lkm.ko")
-            val error = copyUriToCache(lkm.uri, file)
+            val error = copyUriToCacheTimed(lkm.uri, file)
             if (error != null) {
                 bootFile?.delete()
+                onStderr(error)
                 return FlashResult(1, error, false)
             }
             lkmFile = file
-            cmd += " -m ${shellQuote(lkmFile.absolutePath)}"
+            listOf("-m", file.absolutePath)
         }
-
-        is LkmSelection.KmiString -> {
-            cmd += " --kmi ${shellQuote(lkm.value)}"
-        }
-
-        LkmSelection.KmiNone -> {
-            // do nothing
-        }
+        is LkmSelection.KmiString -> listOf("--kmi", lkm.value)
+        LkmSelection.KmiNone -> emptyList()
     }
 
-    // output dir
-    val downloadsDir =
-        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-    cmd += " -o ${shellQuote(downloadsDir.absolutePath)}"
+    try {
+        // Local file patch (selected boot.img, not OTA): no root needed.
+        // Run ksud directly so it can never hang waiting for a root shell
+        // approval that may never come (Prime, 2026-12-30).
+        if (bootFile != null && !ota) {
+            val outDir = File(ksuApp.cacheDir, "patched").apply {
+                deleteRecursively()
+                mkdirs()
+            }
+            val args = mutableListOf("boot-patch", "-b", bootFile.absolutePath)
+            if (allowShell) args += "--allow-shell"
+            if (enableAdb) args += "--enable-adbd"
+            args += lkmArg
+            args += listOf("-o", outDir.absolutePath)
+            onStdout("Patching image…")
+            val result = runKsudDirect(args, onStdout, onStderr)
+            if (result.code != 0) return result
+            val patched = outDir.listFiles()?.filter { it.isFile && it.length() > 0 }
+                ?.maxByOrNull { it.lastModified() }
+            if (patched == null) {
+                val msg = "Patch finished but no patched image was produced."
+                onStderr(msg)
+                return FlashResult(1, msg, false)
+            }
+            // Output always carries the Prime Patch name in Downloads,
+            // never an upstream kernelsu_next_* name.
+            val named = if (patched.name.startsWith("PrimePatch_patched_")) {
+                patched
+            } else {
+                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+                val renamed = File(outDir, "PrimePatch_patched_$stamp.img")
+                if (patched.renameTo(renamed)) renamed else patched
+            }
+            onStdout("Patched image ready: ${named.name} (${named.length() / 1024} KB). Saving to Downloads…")
+            val published = publishToDownloads(named, onStdout)
+            if (published == null) {
+                onStdout("Patched image kept at ${named.absolutePath}")
+            }
+            onStdout("Done. Flash the patched image with fastboot to install root.")
+            return FlashResult(0, "", false)
+        }
 
-    val result = try {
-        flashWithIO("${getKsuDaemonPath()} $cmd", onStdout, onStderr)
+        // Direct install / OTA inactive slot: needs the root shell.
+        var cmd = "boot-patch"
+        cmd += if (bootFile == null) " -f" else " -b ${shellQuote(bootFile.absolutePath)}"
+        if (allowShell) cmd += " --allow-shell"
+        if (enableAdb) cmd += " --enable-adbd"
+        if (ota) cmd += " -u"
+        if (lkmArg.isNotEmpty()) {
+            cmd += " ${lkmArg[0]} ${shellQuote(lkmArg[1])}"
+        }
+        val downloadsDir =
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        cmd += " -o ${shellQuote(downloadsDir.absolutePath)}"
+        val result = flashWithIO("${getKsuDaemonPath()} $cmd", onStdout, onStderr)
+        Log.i("KernelSU", "install boot result: ${result.code == 0}")
+        return FlashResult(result.code, result.err, bootUri == null && result.code == 0)
     } finally {
         bootFile?.delete()
         lkmFile?.delete()
     }
-    Log.i("KernelSU", "install boot result: ${result.isSuccess}")
-
-    // if boot uri is empty, it is direct install, when success, we should show reboot button
-    return FlashResult(result, bootUri == null && result.isSuccess)
 }
 
 fun reboot(reason: String = "") {
@@ -578,15 +934,41 @@ fun isInitBoot(): Boolean {
     return !Os.uname().release.contains("android12-")
 }
 
+/**
+ * Run a ksud info command directly (no libsu shell). ShellUtils/Shell.cmd
+ * go through libsu's main shell, which tries to obtain root first and can
+ * block forever on a su approval that never arrives — that is how the
+ * Flash screen sat on "Starting…" with an empty log (Prime, 2026-12-30).
+ * Info commands need no root, so exec ksud plainly with a hard timeout.
+ */
+private fun runKsudInfo(args: List<String>, timeoutSeconds: Long = 5): List<String> {
+    return runCatching {
+        val process = ProcessBuilder(listOf(getKsuDaemonPath()) + args)
+            .redirectErrorStream(true)
+            .start()
+        runCatching { process.outputStream.close() }
+        val lines = mutableListOf<String>()
+        val reader = Thread {
+            runCatching { process.inputStream.bufferedReader().forEachLine { lines += it } }
+        }
+        reader.isDaemon = true
+        reader.start()
+        if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+            process.destroyForcibly()
+            return@runCatching emptyList()
+        }
+        reader.join(1000)
+        if (process.exitValue() == 0) lines else emptyList()
+    }.getOrDefault(emptyList())
+}
+
 suspend fun getCurrentKmi(): String = withContext(Dispatchers.IO) {
-    val cmd = "boot-info current-kmi"
-    ShellUtils.fastCmd("${getKsuDaemonPath()} $cmd")
+    runKsudInfo(listOf("boot-info", "current-kmi")).firstOrNull()?.trim().orEmpty()
 }
 
 suspend fun getSupportedKmis(): List<String> = withContext(Dispatchers.IO) {
-    val cmd = "boot-info supported-kmis"
-    val out = Shell.cmd("${getKsuDaemonPath()} $cmd").to(ArrayList(), null).exec().out
-    out.filter { it.isNotBlank() }.map { it.trim() }
+    runKsudInfo(listOf("boot-info", "supported-kmis"))
+        .filter { it.isNotBlank() }.map { it.trim() }
 }
 
 fun loadSusfsGuardLkm(kmi: String? = null): Boolean {
@@ -633,33 +1015,32 @@ fun setSusfsAutoLoadEnabled(enabled: Boolean, fallbackKmi: String? = null): Bool
 }
 
 suspend fun isAbDevice(): Boolean = withContext(Dispatchers.IO) {
-    val cmd = "boot-info is-ab-device"
-    ShellUtils.fastCmd("${getKsuDaemonPath()} $cmd").trim().toBoolean()
+    runKsudInfo(listOf("boot-info", "is-ab-device"))
+        .firstOrNull()?.trim().toBoolean()
 }
 
 suspend fun getDefaultPartition(): String = withContext(Dispatchers.IO) {
-    if (rootAvailable()) {
-        val cmd = "boot-info default-partition"
-        ShellUtils.fastCmd("${getKsuDaemonPath()} $cmd").trim()
-    } else {
+    val fromKsud = runKsudInfo(listOf("boot-info", "default-partition"))
+        .firstOrNull()?.trim().orEmpty()
+    fromKsud.ifBlank {
         if (!Os.uname().release.contains("android12-")) "init_boot" else "boot"
     }
 }
 
 suspend fun getSlotSuffix(ota: Boolean): String = withContext(Dispatchers.IO) {
-    val cmd = if (ota) {
-        "boot-info slot-suffix --ota"
+    val args = if (ota) {
+        listOf("boot-info", "slot-suffix", "--ota")
     } else {
-        "boot-info slot-suffix"
+        listOf("boot-info", "slot-suffix")
     }
-    ShellUtils.fastCmd("${getKsuDaemonPath()} $cmd").trim()
+    runKsudInfo(args).firstOrNull()?.trim().orEmpty()
 }
 
 suspend fun getAvailablePartitions(): List<String> = withContext(Dispatchers.IO) {
-    val shell = createRootShell(true)
-    val cmd = "boot-info available-partitions"
-    val out = shell.newJob().add("${getKsuDaemonPath()} $cmd").to(ArrayList(), null).exec().out
-    out.filter { it.isNotBlank() }.map { it.trim() }
+    // No root shell here: creating one can hang on su approval before the
+    // Flash screen prints a single log line (Prime, 2026-12-30).
+    runKsudInfo(listOf("boot-info", "available-partitions"))
+        .filter { it.isNotBlank() }.map { it.trim() }
 }
 
 /** Verify that the actual default patch partition exists in the requested slot. */
@@ -672,7 +1053,7 @@ suspend fun isInstallPartitionAvailable(ota: Boolean = false): Boolean = withCon
         val suffix = getSlotSuffix(ota)
         if (ota && suffix !in setOf("_a", "_b")) return@runCatching false
         if (suffix.isNotEmpty() && suffix !in setOf("_a", "_b")) return@runCatching false
-        ShellUtils.fastCmdResult("[ -e /dev/block/by-name/${partition}${suffix} ]")
+        File("/dev/block/by-name/${partition}${suffix}").exists()
     }.getOrDefault(false)
 }
 

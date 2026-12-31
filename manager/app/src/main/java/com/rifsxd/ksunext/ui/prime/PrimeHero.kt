@@ -14,33 +14,54 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
-/** Top card on Home: live security score. Tapping it opens the Security Center. */
+/**
+ * Top card on Home: root status in the premium hero design (Prime, 2026-12-30).
+ * Same card, ring animation and colours the Security posture card had — only
+ * the content changed: the ring shows the root state, the text beside it says
+ * Working / Not Working / Supported. Security moved down to the tiles.
+ * Tapping opens Patch (install or update root) unless the kernel is unsupported.
+ */
 @Composable
-fun PrimeHeroCard(engineDetected: Boolean, onOpenSecurity: () -> Unit) {
-    val context = LocalContext.current
-    var report by remember { mutableStateOf<SecurityReport?>(null) }
-    LaunchedEffect(engineDetected) {
-        report = withContext(Dispatchers.IO) { PrimeSecurity.evaluate(context, engineDetected) }
+fun PrimeHeroCard(
+    isManager: Boolean,
+    ksuVersion: Int?,
+    supported: Boolean,
+    onPatch: () -> Unit
+) {
+    val working = isManager && ksuVersion != null
+    val headline = when {
+        working -> "Root Working"
+        supported -> "Root Not Working"
+        else -> "Unsupported"
+    }
+    val detail = when {
+        working -> "Prime Patch is active on this device."
+        supported -> "Supported device — root is not installed yet."
+        else -> "This kernel is not supported by Prime Patch."
+    }
+    val tapHint = when {
+        working -> "Tap to update root"
+        supported -> "Tap to patch"
+        else -> "Patch is unavailable on this kernel"
+    }
+    // Ring sweep only: full when working, partial when supported-but-not-rooted.
+    val ringScore = when {
+        working -> 100
+        supported -> 35
+        else -> 0
     }
 
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .clip(MaterialTheme.shapes.extraLarge)
-            .clickable(onClick = onOpenSecurity),
+            .then(if (working || supported) Modifier.clickable(onClick = onPatch) else Modifier),
         shape = MaterialTheme.shapes.extraLarge,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
     ) {
@@ -51,9 +72,10 @@ fun PrimeHeroCard(engineDetected: Boolean, onOpenSecurity: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             PrimeScoreRing(
-                score = report?.score,
-                caption = report?.let { PrimeSecurity.gradeFor(it) } ?: "Checking device",
-                ringSize = 128.dp
+                score = ringScore,
+                caption = headline.removePrefix("Root "),
+                ringSize = 128.dp,
+                centerText = if (working) "✓" else "✕"
             )
             Spacer(Modifier.width(18.dp))
             Column(
@@ -61,19 +83,24 @@ fun PrimeHeroCard(engineDetected: Boolean, onOpenSecurity: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
-                    text = "Security posture",
-                    style = MaterialTheme.typography.titleMedium,
+                    text = "ROOT STATUS",
+                    style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onPrimaryContainer
                 )
                 Text(
-                    text = report?.let { "${it.passed} of ${it.scored} checks passed" }
-                        ?: "Checking device security signals…",
+                    text = headline,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+                Text(
+                    text = detail,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onPrimaryContainer
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "Tap to open Security Center",
+                    text = tapHint,
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary
                 )

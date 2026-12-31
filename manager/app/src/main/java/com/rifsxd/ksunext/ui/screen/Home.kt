@@ -72,6 +72,7 @@ import com.ramcosta.composedestinations.generated.NavGraphs
 import com.ramcosta.composedestinations.generated.destinations.DeviceScreenDestination
 import com.ramcosta.composedestinations.generated.destinations.InstallScreenDestination
 import com.ramcosta.composedestinations.generated.destinations.SecurityScreenDestination
+import com.ramcosta.composedestinations.generated.destinations.PrimeHubScreenDestination
 import com.rifsxd.ksunext.ui.prime.PrimeHeroCard
 import com.rifsxd.ksunext.ui.prime.PrimeQuickActionsHome
 import com.rifsxd.ksunext.ui.prime.PrimeTitle
@@ -208,10 +209,13 @@ fun HomeScreen(navigator: DestinationsNavigator) {
                     .primeAppear(0)
             )
 
+            // Root status in the premium hero card; Security lives in the tiles below.
             Box(modifier = Modifier.primeAppear(1)) {
                 PrimeHeroCard(
-                    engineDetected = isManager,
-                    onOpenSecurity = { navigator.navigate(SecurityScreenDestination) }
+                    isManager = isManager,
+                    ksuVersion = ksuVersion,
+                    supported = kernelVersion.isGKI(),
+                    onPatch = { navigator.navigate(InstallScreenDestination) }
                 )
             }
 
@@ -219,18 +223,13 @@ fun HomeScreen(navigator: DestinationsNavigator) {
                 onPatch = { navigator.navigate(InstallScreenDestination) },
                 onSecurity = { navigator.navigate(SecurityScreenDestination) },
                 onDevice = { navigator.navigate(DeviceScreenDestination) },
-                onCustomize = { navigator.navigate(CustomizationScreenDestination) }
+                onCustomize = { navigator.navigate(CustomizationScreenDestination) },
+                onPrimeHub = { navigator.navigate(PrimeHubScreenDestination) }
             )
 
-            StatusCard(
-                kernelVersion,
-                ksuVersion,
-                kernelUAPIVersion,
-                lkmMode,
-                ksuVersionTagParam = ksuVersionTag
-            ) {
-                navigator.navigate(InstallScreenDestination)
-            }
+            // No second status card here: ROOT STATUS hero above is the
+            // single place (the old "Not installed / Click to install"
+            // card duplicated it — Prime, 2026-12-30).
 
             val homeDestination = BottomBarDestination.entries.firstOrNull()
             val startRoute = homeDestination?.direction?.route

@@ -5,7 +5,6 @@
 **Prime Patch** — Android root management app by **Prime Monir** (প্রাইম মনির).
 Patch, flash, and manage kernel-level root from one clean manager.
 
-> কথার চেয়ে কাজেই আমার পরিচয় — কাজই পরিচয়।
 
 **Version:** 1.0.0 · **Package:** `com.primemonir.primepatch` · **Min Android:** 8.0 (API 26)
 
@@ -53,7 +52,6 @@ app can claim root control.
 - Telegram: https://t.me/Primemonir
 - GitHub: https://github.com/primemonir
 
-> কথার চেয়ে কাজেই আমার পরিচয়
 
 ## Build from source
 

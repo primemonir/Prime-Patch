@@ -45,7 +45,7 @@ val managerVersionName by extra(getVersionName())
  * above the previous 4.0.0 ZIP fallback (120001), so Android does not reject
  * this release as an in-place downgrade.
  */
-fun getVersionCode(): Int = 120005
+fun getVersionCode(): Int = 120014
 
 fun getVersionName(): String = "1.0.0"
 

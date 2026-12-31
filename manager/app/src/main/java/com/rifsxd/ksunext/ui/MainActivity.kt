@@ -258,7 +258,6 @@ class MainActivity : FragmentActivity() {
         }
 
         val prefsInit = getSharedPreferences("settings", MODE_PRIVATE)
-        val enableStartupAnimation = prefsInit.getBoolean("enable_startup_animation", true)
 
         // Prime Patch security hardening:
         // 1) drop touches while another app draws over this window (tapjacking protection)
@@ -284,61 +283,9 @@ class MainActivity : FragmentActivity() {
 
         setContent { Box(modifier = Modifier.fillMaxSize()) {
             KernelSUTheme(darkTheme = primeDarkTheme(), amoledMode = amoledModeState.value) {
-                var showSplash by remember { mutableStateOf(enableStartupAnimation) }
-                var splashRotationTarget by remember { mutableStateOf(0f) }
-                val splashRotation by animateFloatAsState(
-                    targetValue = splashRotationTarget,
-                    animationSpec = tween(
-                        durationMillis = 1400,
-                        easing = FastOutSlowInEasing
-                    ),
-                    finishedListener = {
-                        showSplash = false
-                    },
-                    label = "splashRotation"
-                )
-
-                LaunchedEffect(appLockState.value) {
-                    if (!appLockState.value && showSplash) {
-                        splashRotationTarget += 360f * 6
-                    }
-                }
-
-                AnimatedContent(
-                    targetState = showSplash,
-                    transitionSpec = {
-                        fadeIn(animationSpec = tween(180)) togetherWith fadeOut(animationSpec = tween(180))
-                    },
-                    label = "appSplashTransition"
-                ) { isSplashVisible ->
-                    if (isSplashVisible) {
-                        Box(
-                            modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center
-                            ) {
-                                androidx.compose.foundation.Image(
-                                    painter = painterResource(R.drawable.prime_patch_logo),
-                                    contentDescription = null,
-                                    modifier = Modifier
-                                        .size(120.dp)
-                                        .graphicsLayer { rotationZ = splashRotation }
-                                )
-                                androidx.compose.material3.Text(
-                                    text = "Prime Patch",
-                                    style = MaterialTheme.typography.headlineMedium,
-                                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
-                                )
-                                androidx.compose.material3.Text(
-                                    text = "কথার চেয়ে কাজেই আমার পরিচয়",
-                                    style = MaterialTheme.typography.bodyMedium
-                                )
-                            }
-                        }
-                    } else if (appLockState.value) {
+                // No splash screen: app opens straight to Home (Prime, 2026-12-30).
+                run {
+                    if (appLockState.value) {
                         // Locked: do not compose the NavHost at all, so no
                         // screen effects/navigation run behind the lock.
                         Box(

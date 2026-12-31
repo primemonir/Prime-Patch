@@ -188,13 +188,6 @@ private fun AboutHeader() {
                 color = Color.White.copy(alpha = 0.85f),
                 fontSize = 13.sp
             )
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = "কথার চেয়ে কাজেই আমার পরিচয়",
-                color = Color.White.copy(alpha = 0.92f),
-                fontSize = 14.sp,
-                textAlign = TextAlign.Center
-            )
         }
     }
 }

@@ -23,6 +23,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.composed
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -61,7 +62,7 @@ fun PrimeSectionHeader(text: String, modifier: Modifier = Modifier) {
     Text(
         text = text.uppercase(),
         style = MaterialTheme.typography.labelMedium,
-        color = MaterialTheme.colorScheme.primary,
+        color = Color(0xFF16A34A),
         fontWeight = FontWeight.Bold,
         letterSpacing = 1.4.sp,
         modifier = modifier.padding(start = 4.dp, top = 8.dp)
@@ -74,7 +75,8 @@ fun PrimeScoreRing(
     score: Int?,
     caption: String,
     modifier: Modifier = Modifier,
-    ringSize: Dp = 176.dp
+    ringSize: Dp = 176.dp,
+    centerText: String? = null
 ) {
     val animationsEnabled = ValueAnimator.areAnimatorsEnabled()
     val target = (score ?: 0).coerceIn(0, 100) / 100f
@@ -155,8 +157,8 @@ fun PrimeScoreRing(
                 label = "prime_ring_number"
             )
             Text(
-                text = if (score == null) "…" else shown.toString(),
-                fontSize = (ringSize.value * 0.26f).sp,
+                text = centerText ?: if (score == null) "…" else shown.toString(),
+                fontSize = (ringSize.value * if (centerText != null) 0.34f else 0.26f).sp,
                 fontWeight = FontWeight.Bold
             )
             Text(

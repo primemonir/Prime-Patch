@@ -102,7 +102,7 @@ fun FlashScreen(
 
     // Log stays in memory only: rememberSaveable would put the whole log in
     // the saved-instance-state Bundle (TransactionTooLarge on large logs).
-    var text by remember { mutableStateOf("") }
+    var text by remember { mutableStateOf("Starting…\n") }
     val logContent = remember { StringBuilder() }
     var showFloatAction by rememberSaveable { mutableStateOf(false) }
 
@@ -112,6 +112,22 @@ fun FlashScreen(
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior(rememberTopAppBarState())
     var flashing by rememberSaveable {
         mutableStateOf(FlashingStatus.FLASHING)
+    }
+    var elapsedSeconds by remember { mutableStateOf(0) }
+    LaunchedEffect(flashing) {
+        if (flashing == FlashingStatus.FLASHING) {
+            elapsedSeconds = 0
+            while (true) {
+                kotlinx.coroutines.delay(1000)
+                elapsedSeconds += 1
+                // Heartbeat written directly by the UI timer (hang-6):
+                // even if the operation/channel stalls underneath, the
+                // log visibly advances every 5s and never looks frozen.
+                if (elapsedSeconds % 5 == 0) {
+                    text = appendCappedLog(text, "Still working… ${elapsedSeconds}s\n")
+                }
+            }
+        }
     }
 
     val context = LocalContext.current
@@ -200,8 +216,12 @@ fun FlashScreen(
     }
 
     LaunchedEffect(confirmed, pendingFlashIt) {
-        if (!confirmed || pendingFlashIt == null || text.isNotEmpty() || hasFlashed) return@LaunchedEffect
+        // hasFlashed alone guards re-entry. The old text.isNotEmpty() check
+        // could leave this screen spinning forever without ever starting
+        // the operation (Prime, 2026-12-30).
+        if (!confirmed || pendingFlashIt == null || hasFlashed) return@LaunchedEffect
         hasFlashed = true
+        text = appendCappedLog(text, "Operation started.\n")
         val output = Channel<Pair<Boolean, String>>(Channel.UNLIMITED)
         val operation = async(Dispatchers.IO) {
             try {
@@ -217,30 +237,52 @@ fun FlashScreen(
             }
         }
 
+        // Watchdog: the log must never sit silent and the screen must
+        // never spin forever, whatever step stalls underneath. A
+        // heartbeat line every 10s, and a hard stop that ends the screen
+        // with a clear error (Prime, 2026-12-30 11:06 — 60s on
+        // "Checking operation…" with nothing after it).
+        val isLocalPatch = pendingFlashIt is FlashIt.FlashBoot &&
+            (pendingFlashIt as FlashIt.FlashBoot).boot != null &&
+            !(pendingFlashIt as FlashIt.FlashBoot).ota
+        val hardLimitSeconds = if (isLocalPatch) 180 else 360
+        val watchdog = launch {
+            var waited = 0
+            while (flashing == FlashingStatus.FLASHING && waited < hardLimitSeconds) {
+                kotlinx.coroutines.delay(10_000)
+                waited += 10
+                if (flashing != FlashingStatus.FLASHING) break
+                if (waited >= hardLimitSeconds) {
+                    output.trySend(
+                        true to "Stopped waiting after ${hardLimitSeconds}s — the operation did not finish. " +
+                            "Try Select file patch; it needs no root and finishes in seconds."
+                    )
+                    flashing = FlashingStatus.FAILED
+                    operation.cancel()
+                } else {
+                    // heartbeat is written by the UI timer (hang-6)
+                }
+            }
+        }
+
         // Consume output on the main coroutine, batched per drain;
         // root-shell callbacks never mutate Compose state.
+        // Single-writer appends on the main thread (hang-6): the old
+        // snapshot-and-reassign batch could overwrite heartbeat lines
+        // written meanwhile, making a working patch look frozen.
         for ((isError, line) in output) {
-            var display = text
-            var currentIsError = isError
-            var currentLine = line
-            while (true) {
-                appendCappedLog(logContent, currentLine + "\n")
-                if (!currentIsError) {
-                    val lineText = currentLine + "\n"
-                    display = if (lineText.startsWith("\u001b[H\u001b[J")) { // clear command
-                        lineText.substring(6)
-                    } else {
-                        appendCappedLog(display, lineText)
-                    }
-                }
-                val next = output.tryReceive().getOrNull() ?: break
-                currentIsError = next.first
-                currentLine = next.second
+            appendCappedLog(logContent, line + "\n")
+            val lineText = line + "\n"
+            text = if (!isError && lineText.startsWith("\u001b[H\u001b[J")) { // clear command
+                lineText.substring(6)
+            } else {
+                appendCappedLog(text, lineText)
             }
-            text = display
         }
 
         val result = operation.await()
+        watchdog.cancel()
+        if (flashing != FlashingStatus.FLASHING) return@LaunchedEffect
         if (result.code != 0) {
             text = appendCappedLog(
                 text,
@@ -405,7 +447,7 @@ fun FlashScreen(
                 .padding(innerPadding)
                 .nestedScroll(scrollBehavior.nestedScrollConnection),
         ) {
-            PrimePatchHeader(flashing)
+            PrimePatchHeader(flashing, elapsedSeconds)
             Column(
                 modifier = Modifier
                     .weight(1f)
@@ -502,30 +544,78 @@ sealed class FlashIt : Parcelable {
     data object FlashUninstall : FlashIt()
 }
 
+/**
+ * Native late-load check with a hard 5s cap. The ioctl itself should answer
+ * instantly, but on 2026-12-30 the Flash screen sat on "Checking operation…"
+ * for 60s+ with no further log line (Prime's screenshot) — no check on this
+ * screen may ever wait without a bound again. Returns null on timeout.
+ */
+private fun isLateLoadModeBounded(): Boolean? {
+    var result: Boolean? = null
+    val worker = Thread {
+        result = runCatching { Natives.isLateLoadMode }.getOrDefault(false)
+    }
+    worker.isDaemon = true
+    worker.start()
+    worker.join(5_000)
+    return if (worker.isAlive) null else result
+}
+
 suspend fun flashIt(
     flashIt: FlashIt,
     onStdout: (String) -> Unit,
     onStderr: (String) -> Unit
 ): FlashResult {
-    if (Natives.isLateLoadMode && (
-            flashIt is FlashIt.FlashAnyKernel ||
-                flashIt is FlashIt.FlashUninstall ||
-                flashIt is FlashIt.FlashRestore ||
-                flashIt is FlashIt.FlashBoot && (flashIt.boot == null || flashIt.ota)
-            )
-    ) {
-        return FlashResult(1, "", false)
+    // Local file patch needs no root and no kernel state at all. It must
+    // never touch the native driver check first: that check is exactly
+    // where the screen hung on "Checking operation…" while the original
+    // KernelSU Next finished the same patch instantly (Prime, 2026-12-30
+    // 11:06). Go straight to the patch, like upstream does.
+    val isLocalPatch = flashIt is FlashIt.FlashBoot && flashIt.boot != null && !flashIt.ota
+    if (isLocalPatch) {
+        onStdout("Local file patch — no root check needed.")
+    } else {
+        onStdout("Checking operation…")
+        val lateLoad = isLateLoadModeBounded()
+        if (lateLoad == null) {
+            val msg = "Root engine check timed out after 5s. " +
+                "Use Select file patch instead — it needs no root."
+            onStderr(msg)
+            return FlashResult(1, msg, false)
+        }
+        onStdout("Operation check done.")
+        if (lateLoad && (
+                flashIt is FlashIt.FlashAnyKernel ||
+                    flashIt is FlashIt.FlashUninstall ||
+                    flashIt is FlashIt.FlashRestore ||
+                    flashIt is FlashIt.FlashBoot && (flashIt.boot == null || flashIt.ota)
+                )
+        ) {
+            return FlashResult(1, "", false)
+        }
     }
 
     return when (flashIt) {
         is FlashIt.FlashBoot -> {
             // Revalidate sensitive direct/inactive-slot installs immediately before root work.
-            if ((flashIt.boot == null || flashIt.ota) &&
-                (!Natives.isFullFeatured() || !isInstallPartitionAvailable(ota = flashIt.ota))
-            ) {
+            // Bounded at 15s: isFullFeatured() asks libsu about root, which
+            // can block on an approval that never arrives.
+            val verified = if (flashIt.boot == null || flashIt.ota) {
+                onStdout("Verifying target partition…")
+                kotlinx.coroutines.withTimeoutOrNull(15_000) {
+                    withContext(Dispatchers.IO) {
+                        Natives.isFullFeatured() && isInstallPartitionAvailable(ota = flashIt.ota)
+                    }
+                } ?: false.also {
+                    onStderr("Partition verification timed out after 15s.")
+                }
+            } else {
+                true
+            }
+            if ((flashIt.boot == null || flashIt.ota) && !verified) {
                 FlashResult(
                     1,
-                    "Direct installation is unavailable: the root engine or target partition could not be verified.",
+                    "Direct installation is unavailable: the root engine or target partition could not be verified. Use Select file patch instead.",
                     false
                 )
             } else {
@@ -620,7 +710,7 @@ fun InstallPreview() {
  * On failure: the ring closes in red and a cross draws itself.
  */
 @Composable
-private fun PrimePatchHeader(status: FlashingStatus) {
+private fun PrimePatchHeader(status: FlashingStatus, elapsedSeconds: Int = 0) {
     val infinite = androidx.compose.animation.core.rememberInfiniteTransition(label = "prime_patch")
     val spinA by infinite.animateFloat(
         initialValue = 0f,
@@ -664,7 +754,7 @@ private fun PrimePatchHeader(status: FlashingStatus) {
         FlashingStatus.FAILED -> RED
     }
     val caption = when (status) {
-        FlashingStatus.FLASHING -> "Applying patch. Keep this screen open."
+        FlashingStatus.FLASHING -> "Applying patch… ${elapsedSeconds}s — keep this screen open."
         FlashingStatus.SUCCESS -> "Patch applied"
         FlashingStatus.FAILED -> "Patch failed. See the log below."
     }
