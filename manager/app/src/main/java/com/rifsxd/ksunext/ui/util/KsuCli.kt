@@ -543,6 +543,35 @@ sealed class LkmSelection : Parcelable {
 private fun copyUriToCache(uri: Uri, destination: File): String? =
     copyUriToCacheTimed(uri, destination, onStdout = null, checkBootHeader = false)
 
+private fun directPathFor(uri: Uri): File? = runCatching {
+    if (uri.scheme == "file") {
+        return@runCatching uri.path?.let { File(it) }
+            ?.takeIf { it.canRead() && it.length() > 0 }
+    }
+    if (!DocumentsContract.isDocumentUri(ksuApp, uri)) return@runCatching null
+    val id = DocumentsContract.getDocumentId(uri)
+    val file = when {
+        id.startsWith("raw:") -> File(id.removePrefix("raw:"))
+        id.startsWith("primary:") ->
+            File(Environment.getExternalStorageDirectory(), id.removePrefix("primary:"))
+        else -> null
+    }
+    file?.takeIf { it.canRead() && it.length() > 0 }
+}.getOrNull()
+
+private fun documentIdKind(uri: Uri): String = runCatching {
+    if (uri.scheme == "file") return@runCatching "file"
+    if (!DocumentsContract.isDocumentUri(ksuApp, uri)) return@runCatching "content"
+    val id = DocumentsContract.getDocumentId(uri)
+    when {
+        id.startsWith("raw:") -> "raw"
+        id.startsWith("primary:") -> "primary"
+        id.startsWith("msf:") -> "msf"
+        id.all { it.isDigit() } -> "numeric"
+        else -> "other"
+    }
+}.getOrDefault("unknown")
+
 /**
  * Selected-file copy — hang-10 rewrite (Prime, 2026-12-31: build
  * 120017 sat 21s after "Reading selected image…" with NO stage log
