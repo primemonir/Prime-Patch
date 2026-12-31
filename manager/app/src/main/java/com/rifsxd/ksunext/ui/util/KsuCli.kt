@@ -574,6 +574,18 @@ private fun copyUriToCacheFast(
     onStdout?.invoke("Opening selected file… (provider: ${uri.authority ?: "file"})")
     destination.delete()
     val resolver = ksuApp.contentResolver
+    val knownMagic = listOf("ANDROID!", "VNDRBOOT", "BOOTLDR!", "DHTB", "BLOB", "KRNL")
+    fun headerError(head: ByteArray, read: Int): String? {
+        if (!checkBootHeader) return null
+        if (read < 8) return "The selected file could not be opened. Re-select it and try again."
+        val magic = String(head, 0, 8, Charsets.US_ASCII)
+        if (knownMagic.none { magic.startsWith(it) }) {
+            return "Selected file is not a boot/init_boot image (bad header). " +
+                "Select the stock boot.img or init_boot.img for this device."
+        }
+        onStdout?.invoke("Boot image header OK. Copying…")
+        return null
+    }
     return try {
         var copied = 0L
         var total = -1L
@@ -588,57 +600,9 @@ private fun copyUriToCacheFast(
                 )
             }
         }
-        val pfd = runCatching { resolver.openFileDescriptor(uri, "r") }.getOrNull()
-        if (pfd != null) {
-            pfd.use { descriptor ->
-                total = runCatching { Os.fstat(descriptor.fileDescriptor).st_size }.getOrDefault(-1L)
-                if (total > 0) {
-                    onStdout?.invoke("Selected file: ${total / 1024 / 1024} MB")
-                }
-                if (checkBootHeader && total > 512L * 1024 * 1024) {
-                    return "Selected file is ${total / 1024 / 1024} MB — too large for a boot image. " +
-                        "Select the stock boot.img or init_boot.img (usually under 128 MB)."
-                }
-                java.io.FileInputStream(descriptor.fileDescriptor).use { input ->
-                    if (checkBootHeader) {
-                        val header = ByteArray(16)
-                        var read = 0
-                        while (read < header.size) {
-                            val n = input.read(header, read, header.size - read)
-                            if (n <= 0) break
-                            read += n
-                        }
-                        if (read < 8) return "The selected file could not be opened. Re-select it and try again."
-                        val magic = String(header, 0, 8, Charsets.US_ASCII)
-                        val known = listOf("ANDROID!", "VNDRBOOT", "BOOTLDR!", "DHTB", "BLOB", "KRNL")
-                        if (known.none { magic.startsWith(it) }) {
-                            return "Selected file is not a boot/init_boot image (bad header). " +
-                                "Select the stock boot.img or init_boot.img for this device."
-                        }
-                        onStdout?.invoke("Boot image header OK. Copying…")
-                        // Rewind the same fd; no second provider open.
-                        runCatching { input.channel.position(0) }
-                            .getOrElse { return "The selected file could not be re-read. Copy it to Download and select it from there." }
-                    }
-                    java.io.FileOutputStream(destination).use { output ->
-                        val inChannel = input.channel
-                        val outChannel = output.channel
-                        var position = 0L
-                        while (true) {
-                            val moved = inChannel.transferTo(position, 8L * 1024 * 1024, outChannel)
-                            if (moved <= 0) break
-                            position += moved
-                            copied = position
-                            progress(copied)
-                            if (total > 0 && position >= total) break
-                        }
-                    }
-                }
-            }
-        }
-        if (copied <= 0L) {
-            // Provider gave no usable fd: single stream copy, 1 MB buffer.
-            onStdout?.invoke("Direct read unavailable — using stream copy…")
+        // Single-pass stream copy: header checked inline on the first
+        // chunk, no rewind, no second open, 1 MB buffer.
+        fun streamCopy(): String? {
             val input = resolver.openInputStream(uri)
                 ?: return "The selected file could not be opened. Re-select it and try again."
             input.use { source ->
@@ -649,15 +613,8 @@ private fun copyUriToCacheFast(
                         val n = source.read(buffer)
                         if (n <= 0) break
                         if (!headerChecked) {
-                            if (n < 8) return "The selected file could not be opened. Re-select it and try again."
-                            val magic = String(buffer, 0, 8, Charsets.US_ASCII)
-                            val known = listOf("ANDROID!", "VNDRBOOT", "BOOTLDR!", "DHTB", "BLOB", "KRNL")
-                            if (known.none { magic.startsWith(it) }) {
-                                return "Selected file is not a boot/init_boot image (bad header). " +
-                                    "Select the stock boot.img or init_boot.img for this device."
-                            }
+                            headerError(buffer, n)?.let { return it }
                             headerChecked = true
-                            onStdout?.invoke("Boot image header OK. Copying…")
                         }
                         output.write(buffer, 0, n)
                         copied += n
@@ -669,6 +626,73 @@ private fun copyUriToCacheFast(
                         progress(copied)
                     }
                 }
+            }
+            return null
+        }
+        // Hang-7 (Prime, 2026-12-31 13:11: patch sat 50s on the Downloads
+        // provider). Downloads/Media/ExternalStorage document providers
+        // hand back pipe-backed fds: fstat size is useless, channel
+        // position(0) rewind fails or blocks, and transferTo on a pipe
+        // stalls — the 45s cap fired with nothing copied. Those
+        // providers stream fine, so go stream-first for them and never
+        // touch the fd path.
+        val streamFirstProviders = setOf(
+            "com.android.providers.downloads.documents",
+            "com.android.providers.media.documents",
+            "com.android.externalstorage.documents"
+        )
+        if (uri.authority in streamFirstProviders) {
+            streamCopy()?.let { return it }
+        } else {
+            val pfd = runCatching { resolver.openFileDescriptor(uri, "r") }.getOrNull()
+            if (pfd != null) {
+                pfd.use { descriptor ->
+                    total = runCatching { Os.fstat(descriptor.fileDescriptor).st_size }.getOrDefault(-1L)
+                    if (total > 0) {
+                        onStdout?.invoke("Selected file: ${total / 1024 / 1024} MB")
+                    }
+                    if (checkBootHeader && total > 512L * 1024 * 1024) {
+                        return "Selected file is ${total / 1024 / 1024} MB — too large for a boot image. " +
+                            "Select the stock boot.img or init_boot.img (usually under 128 MB)."
+                    }
+                    java.io.FileInputStream(descriptor.fileDescriptor).use { input ->
+                        java.io.FileOutputStream(destination).buffered(1024 * 1024).use { output ->
+                            // No rewind, no transferTo: header bytes are
+                            // written first, then a plain buffered loop —
+                            // works on seekable and pipe fds alike.
+                            if (checkBootHeader) {
+                                val header = ByteArray(16)
+                                var read = 0
+                                while (read < header.size) {
+                                    val n = input.read(header, read, header.size - read)
+                                    if (n <= 0) break
+                                    read += n
+                                }
+                                headerError(header, read)?.let { return it }
+                                output.write(header, 0, read)
+                                copied += read
+                            }
+                            val buffer = ByteArray(1024 * 1024)
+                            while (true) {
+                                val n = input.read(buffer)
+                                if (n <= 0) break
+                                output.write(buffer, 0, n)
+                                copied += n
+                                if (checkBootHeader && copied > 512L * 1024 * 1024) {
+                                    destination.delete()
+                                    return "Selected file is too large for a boot image. " +
+                                        "Select the stock boot.img or init_boot.img (usually under 128 MB)."
+                                }
+                                progress(copied)
+                                if (total > 0 && copied >= total) break
+                            }
+                        }
+                    }
+                }
+            }
+            if (copied <= 0L) {
+                onStdout?.invoke("Direct read unavailable — using stream copy…")
+                streamCopy()?.let { return it }
             }
         }
         if (destination.length() <= 0L) {
@@ -712,7 +736,7 @@ private fun copyUriToCacheTimed(
     return if (worker.isAlive) {
         "Reading the selected file timed out after ${timeoutSeconds}s. " +
             "The app that supplied the file is not responding. " +
-            "Copy the image to Download first, then select it from there."
+            "Re-select it with the Files app, or copy it to another folder and select it from there."
     } else if (error != null) {
         temp.delete()
         error
