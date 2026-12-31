@@ -20,6 +20,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import android.widget.Toast
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -53,6 +59,36 @@ fun PrimeHubScreen(navigator: DestinationsNavigator) {
     var rows by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     var kpmFiles by remember { mutableStateOf<List<String>>(emptyList()) }
     var kpmSupport by remember { mutableStateOf("Checking…") }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val kpmPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    val name = uri.lastPathSegment?.substringAfterLast('/')
+                        ?.takeIf { it.endsWith(".kpm", true) } ?: "module.kpm"
+                    val tmp = java.io.File(context.cacheDir, name)
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        tmp.outputStream().use { input.copyTo(it) }
+                    } ?: return@runCatching false
+                    ShellUtils.fastCmd(
+                        "mkdir -p /data/adb/kpm && cp '${tmp.absolutePath}' '/data/adb/kpm/$name' && chmod 644 '/data/adb/kpm/$name'"
+                    )
+                    tmp.delete()
+                    true
+                }.getOrDefault(false)
+            }
+            Toast.makeText(
+                context,
+                if (ok) "KPM saved to /data/adb/kpm" else "KPM import failed (root needed)",
+                Toast.LENGTH_SHORT
+            ).show()
+            scanKey += 1
+        }
+    }
 
     LaunchedEffect(scanKey) {
         withContext(Dispatchers.IO) {
@@ -67,6 +103,12 @@ fun PrimeHubScreen(navigator: DestinationsNavigator) {
             val susfs = runCatching { getSuSFSVersion().trim() }.getOrDefault("")
             val zygisk = runCatching { Natives.isZygiskEnabled() }.getOrDefault(false)
             val selinux = sh("getenforce").ifBlank { "unknown" }
+            val kernel = sh("uname -r").ifBlank { "unknown" }
+            val kmi = Regex("""android\d+-\d+\.\d+""").find(kernel)?.value
+                ?: "non-GKI (no KMI — KernelPatch edition path)"
+            val kallsyms = yes("[ -r /proc/kallsyms ] && [ \$(head -c 20 /proc/kallsyms 2>/dev/null | grep -c 0000000000000000) -eq 0 ] && echo yes")
+            val avb = sh("getprop ro.boot.verifiedbootstate").ifBlank { "unknown" }
+            val slot = sh("getprop ro.boot.slot_suffix").ifBlank { "A/B n/a" }
 
             rows = listOf(
                 "Prime Patch (KernelSU Next base)" to
@@ -79,7 +121,13 @@ fun PrimeHubScreen(navigator: DestinationsNavigator) {
                 "Magisk" to if (magisk) "Detected (/data/adb/magisk)" else "Not present",
                 "APatch / FolkPatch" to if (apatch) "Detected" else "Not present",
                 "KernelPatch core" to if (kpatch) "Detected" else "Not present",
-                "SELinux" to selinux
+                "SELinux" to selinux,
+                "Kernel" to kernel,
+                "KMI" to kmi,
+                "KALLSYMS (KernelPatch/KPM requirement)" to
+                    if (kallsyms) "Available" else "Not readable / zeroed",
+                "Verified boot" to avb,
+                "Boot slot" to slot
             )
 
             kpmSupport = when {
@@ -144,13 +192,33 @@ fun PrimeHubScreen(navigator: DestinationsNavigator) {
                 } else {
                     kpmFiles.forEach { f ->
                         Row(Modifier.fillMaxWidth()) {
-                            Text(f, style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                f,
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedButton(onClick = {
+                                scope.launch {
+                                    withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            ShellUtils.fastCmd("rm -f '/data/adb/kpm/$f'")
+                                        }
+                                    }
+                                    scanKey += 1
+                                }
+                            }) { Text("Delete") }
                         }
                     }
                 }
             }
         }
 
+        OutlinedButton(
+            onClick = { kpmPicker.launch(arrayOf("*/*")) },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Import .kpm file")
+        }
         OutlinedButton(onClick = { scanKey += 1 }, modifier = Modifier.fillMaxWidth()) {
             Text("Scan again")
         }
